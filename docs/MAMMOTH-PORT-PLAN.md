@@ -581,6 +581,25 @@ Decided (arin, 2026-11-27): **one session, in order.** No parallel lanes.
      if ever run inside a task. Nothing does that today.
 2. **C++ runtime** (4.5), with the libc additions (4.6) and the module
    failure path (4.10). Ends with the C++ sample module passing in `gate.sh`.
+   **BUILT 2026-11-27.** `unocxx/README.md`, `pc64/uno_modfail.h`, `S-CXX`
+   in `pc64/SPEC.md`. Where it differs from 4.5 and 4.10 above:
+   - **Fewer Win32 names than the spike listed.** unocxx replaces libgcc's
+     `gthr-win32*.o` and `emutls.o` members whole (threads, mutexes,
+     conditions, once, keys, `thread_local` straight onto tasks), so most of
+     the 33 never arise. `libgcc_eh.a` is not linked at all.
+   - **The COMDAT question did not arise**: `ld -r` then a normal DLL link with
+     section GC resolves everything. The one surprise was GC dropping the app
+     descriptor; the build makes it a GC root.
+   - **One guard, not one per call site.** The shell re-arms a single guard at
+     the top of every frame-loop iteration, which covers every hook and every
+     canvas callback. A failure inside a task ends the task and is queued for
+     the next frame. The culprit is read off the caller's address, so the
+     kernel's own `abort()` still panics.
+   - **A failed unoui-class app's window becomes a notice** naming the
+     reason; closing it and reopening loads a fresh copy (the old one's
+     memory is not reclaimed).
+   - **The libc additions also give `printf` its floats** (`%f %e %g`), which
+     printed `<flt>` before.
 3. **File handles** (4.1) and long-name reading (4.2), with the heap's first
    step (4.9).
 4. **Mammoth** (section 5): the platform file, the front end, the vendoring.
