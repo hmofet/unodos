@@ -312,12 +312,22 @@ static int in_image(unsigned long long a)
            a <  (unsigned long long)(uintptr_t)__ImageBase + g_image_size;
 }
 
-/* writes "name+0x12 [rva 0x3456]" or "[rva 0x3456]" or "outside image" */
+/* a loaded module's code: "FILE.UNO+0x1234" (pc64_modload.c's registry) */
+int uno_mod_where(const void *addr, const char **file, unsigned long *off);
+static int in_module(unsigned long long a)
+{ return uno_mod_where((const void *)(uintptr_t)a, 0, 0); }
+
+/* writes "name+0x12 [rva 0x3456]" or "[rva 0x3456]", "FILE.UNO+0x12" for a
+ * module, or "outside image" */
 static int sym_name(char *out, int max, unsigned long long addr)
 {
     unsigned int rva, lo = 0, hi = uno_dbgsym_n;
-    if (!in_image(addr))
+    if (!in_image(addr)) {
+        const char *file; unsigned long off;
+        if (uno_mod_where((const void *)(uintptr_t)addr, &file, &off))
+            return snprintf(out, (size_t)max, "%s+0x%lx", file, off);
         return snprintf(out, (size_t)max, "(outside image: %llx)", addr);
+    }
     rva = (unsigned int)(addr - (uintptr_t)__ImageBase);
     if (!uno_dbgsym_n)
         return snprintf(out, (size_t)max, "[rva 0x%x]", rva);
@@ -470,7 +480,7 @@ static void rp_frame(const DbgFrame *f)
             if (bp < lo || bp > hi - 16 || (bp & 7)) break;
             nbp = *(unsigned long long *)(uintptr_t)bp;
             ret = *(unsigned long long *)(uintptr_t)(bp + 8);
-            if (!in_image(ret)) break;
+            if (!in_image(ret) && !in_module(ret)) break;
             sym_name(nb, sizeof nb, ret);
             rp("  #%02d %llx  %s\n", depth, ret, nb);
             if (nbp <= bp) break;
@@ -487,7 +497,7 @@ static void rp_frame(const DbgFrame *f)
         int i;
         for (i = 0; i < 48; i++) {
             unsigned long long v = sp[i];
-            if (in_image(v)) {
+            if (in_image(v) || in_module(v)) {
                 sym_name(nb, sizeof nb, v);
                 rp("  rsp+%03x: %016llx  %s\n", i * 8, v, nb);
             }
@@ -883,7 +893,7 @@ void uno_dbg_panic(const char *why)
         for (depth = 0; depth < 32 && bp && !(bp & 7); depth++) {
             unsigned long long ret = *(unsigned long long *)(uintptr_t)(bp + 8);
             unsigned long long nbp = *(unsigned long long *)(uintptr_t)bp;
-            if (!in_image(ret)) break;
+            if (!in_image(ret) && !in_module(ret)) break;
             sym_name(nb, sizeof nb, ret);
             rp("  #%02d %llx  %s\n", depth, ret, nb);
             if (nbp <= bp) break;
