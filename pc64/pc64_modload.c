@@ -28,6 +28,7 @@
 #include "unolog.h"
 #include "unovirt_mgr.h"     /* appliances: the manager surface VMGR.UNO uses */
 #include "pc64_pkg.h"        /* unopkg: the two calls a foreign-app shim makes */
+#include "../unosched/uno_task.h"   /* tasks: exported below, reaped at unload */
 #include "pc64_fs.h"
 #include "uno_binds.h"    /* uno.bind_* / uno.pref_* exports */
 #include "fat.h"
@@ -400,6 +401,19 @@ static const struct { const char *name; void *addr; } kExports[] = {
      * hook is (uni, scan, ctrl), so without this UnoOffice could not tell
      * Shift+Right from Right, nor Alt+F from F. */
     KX(pc64_shell_key_mods),
+    /* Tasks (../unosched/uno_task.h): a function on its own stack that runs
+     * until it yields, so long work can be straight-line code instead of a
+     * hand-sliced tick function or a frozen desktop.  What is here is what a
+     * task and its owner need.  What is NOT here is the scheduler itself
+     * (uno_sched_run, the slice length, kill-by-address): the shell decides
+     * when tasks get the processor, and no app has a reason to. */
+    KX(uno_task_spawn), KX(uno_task_done), KX(uno_task_join), KX(uno_task_detach),
+    KX(uno_task_cancel), KX(uno_task_kill), KX(uno_task_self),
+    KX(uno_task_cancelled), KX(uno_task_exit), KX(uno_task_yield),
+    KX(uno_task_checkpoint), KX(uno_task_sleep_ms),
+    KX(uno_task_count), KX(uno_task_stat),
+    KX(uno_task_lock), KX(uno_task_trylock), KX(uno_task_unlock),
+    KX(uno_task_cond_wait), KX(uno_task_cond_wait_ms), KX(uno_task_cond_signal),
 };
 #define NEXPORT ((int)(sizeof kExports / sizeof kExports[0]))
 
@@ -1055,6 +1069,10 @@ UnoAppEntry uno_mod_load_user(int vol, const char *path)
 void uno_mod_unload_user(void)
 {
     if (!gUserBase) return;
+    /* A task whose code is about to be unmapped (or overwritten: a slot load
+     * reuses the same pages) must not be resumed into it.  By entry address,
+     * so it needs no cooperation from the module being dropped. */
+    uno_task_kill_range(gUserBase, gUserBase + (gUserNp << 12));
     if (!(gUserSlot && gUserBase == gUserSlot))   /* slot loads stay resident */
         mod_free(gUserBase, gUserNp);
     gUserBase = 0; gUserNp = 0;

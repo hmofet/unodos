@@ -140,6 +140,31 @@ mkuno.py convert app.dll -> APPS/<NAME>.UNO
 Adding an export: add a `KX(name)` line in `pc64_modload.c`: build.sh greps
 that table for the import check, and the kernel link fails on a typo.
 
+## Background work: tasks
+
+A module that has work longer than a frame spawns a task instead of slicing
+the work into its `frame()` hook. The API is `../unosched/uno_task.h`, the
+explanation is `../unosched/README.md`, and the calls a module can import are
+the `uno_task_*` block at the end of `kExports`.
+
+What a module has to know:
+
+- **A task may call what a frame hook may call, except anything modal.** A
+  dialog opened from a task would run the shell's input loop on the task's
+  stack. Leave results where your `frame()` hook will find them.
+- **Yield.** `uno_task_checkpoint()` in every loop that can run long. A file
+  read through `uno_fs_read_at` yields by itself.
+- **A read from a task can fail with -1 where the same read on the main flow
+  would not**: it was paused while something on the volume changed (S-TSK-09).
+  Read again.
+- **Stop your tasks in `closed()`**: `uno_task_cancel` and `uno_task_join`, or
+  `uno_task_kill`. A user-slot module is reaped by the loader when it is
+  unloaded; a resident module is not unloaded, so nobody else will.
+- **Stack**: 64 KB unless you ask for more. `uno_task_stat` reports the
+  high-water mark; an overrun into the guard bytes kills the task and is
+  logged.
+- **Tasks pause while a modal dialog is open** and resume when it closes.
+
 ## Verification
 
 - `python3 tools/appdesc_test.py`: mkuno's validator rejects what it promises
