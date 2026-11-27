@@ -602,6 +602,27 @@ Decided (arin, 2026-11-27): **one session, in order.** No parallel lanes.
      printed `<flt>` before.
 3. **File handles** (4.1) and long-name reading (4.2), with the heap's first
    step (4.9).
+   **BUILT 2026-11-27.** `pc64/STORAGE.md` "Files by handle", `S-FH` in
+   `pc64/SPEC.md`, `pc64/tools/fat_host_test.sh`. Where it differs from 4.1,
+   4.2 and 4.9 above:
+   - **Handles on one file share one node** (size, chain, cluster map), keyed
+     by the directory entry's position; that is what makes two handles agree
+     and replace-while-open work.
+   - **The orphan rule covers the old API too**: `uno_fs_write` over a file
+     somebody has open no longer frees the chain under the reader.
+   - **FSInfo is kept current.** `fsck.vfat` flagged its stale free count on
+     every image this driver had written, before this step as well.
+   - **The task rule is per file**, as promised: a paused handle read fails
+     only if its own file shrank or the volume remounted.
+   - **Volume kinds**: native FAT has everything; the RAM disk has read/write
+     handles but no replace, remove or TEMP (it has no delete); firmware
+     volumes are read-only. The NVMe and SDHCI gates were NOT extended: the
+     host test grades the FAT logic against real images, and S-FH runs the
+     same calls through the booted machine's block path.
+   - **The heap** takes a quarter of the free conventional memory below 4 GiB,
+     at most 512 MiB, at least 16 MiB, before the firmware goes (458 MiB on a
+     2 GiB QEMU; none on the 256 MiB gate machine, which SKIPs S-FH-08). A BIOS
+     boot keeps the fixed 32 MB.
 4. **Mammoth** (section 5): the platform file, the front end, the vendoring.
    The regex promotion (4.8) and the shell services (4.11) ride with this
    step. **This is the first release: FAT32, files up to 4 GiB.**

@@ -165,6 +165,17 @@ What a module has to know:
   logged.
 - **Tasks pause while a modal dialog is open** and resume when it closes.
 
+## Files
+
+A module that reads a file whole or writes one whole can keep using
+`uno_fs_read` / `uno_fs_write`. One that streams, seeks or edits large files
+opens a handle instead (`pc64_fs.h`, "files by handle"): 64-bit positional
+reads and writes, truncate, sync, and `uno_fs_replace` for a safe save (write
+a temporary file, then swap it in; whoever still has the old file open keeps
+reading it). Long names work in paths and in `uno_fs_readdir`. A handle a
+module leaves open is closed for it if the module fails or is unloaded.
+`uno_mem_free_bytes()` says how much heap there is to size buffers from.
+
 ## C++ modules
 
 A module can be written in C++17 with the standard library. The runtime that
