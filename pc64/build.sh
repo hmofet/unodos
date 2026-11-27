@@ -691,6 +691,82 @@ if [ "$1" != "legacy" ]; then
     # right one to prove that an app from disk can bring its own icon too
     # (`icon: file:VMGR.QOI` in its descriptor; decoded by pc64_qoi.c).
     "$PY" tools/mkicon.py --demo build/esp/APPS/VMGR.QOI
+    # ---- C++ modules (../unocxx/README.md) -------------------------------
+    # A C++ compiler has been a pc64 build dependency since 2026-11-27, with an
+    # opt-out: UNO_CXX=0 skips every C++ module, so the OS itself (all C)
+    # still builds on a machine without g++. The pipeline is the C modules'
+    # with one step in front: a partial link (ld -r) pulls the parts of
+    # libstdc++ / libsupc++ / libgcc the module uses INTO the module, beside
+    # unocxx, so what is left undefined is plain C that the kernel exports.
+    # tools/mkcxx.py checks that list (the C++ form of the import assert
+    # above) and writes the __imp_ cells MinGW's dllimport declarations load
+    # through. libgcc_eh.a is never linked: unocxx replaces its thread and
+    # thread_local members, and the rest of it is the unwinder, which a
+    # -fno-exceptions module does not have.
+    if [ "${UNO_CXX:-1}" != "0" ]; then
+        CXX="${CXX:-x86_64-w64-mingw32-g++}"
+        LD="${LD:-x86_64-w64-mingw32-ld}"
+        OBJCOPY="${OBJCOPY:-x86_64-w64-mingw32-objcopy}"
+        command -v "$CXX" >/dev/null 2>&1 || {
+            echo "FAIL: C++ modules need $CXX (Debian/Ubuntu: g++-mingw-w64-x86-64)." >&2
+            echo "      Install it, or build without C++ modules: UNO_CXX=0 ./build.sh" >&2
+            exit 1; }
+        echo "[3e] building unocxx and the C++ modules..."
+        mkdir -p build/cxx
+        CXXA_STD="$("$CXX" -print-file-name=libstdc++.a)"
+        CXXA_SUP="$("$CXX" -print-file-name=libsupc++.a)"
+        CXXA_GCC="$("$CXX" -print-libgcc-file-name)"
+        for a in "$CXXA_STD" "$CXXA_SUP" "$CXXA_GCC"; do
+            [ -f "$a" ] || { echo "FAIL: $CXX has no $a" >&2; exit 1; }
+        done
+        CXXF="-std=c++17 -O2 -Wall -fno-exceptions -fno-stack-protector \
+              -mno-stack-arg-probe -ffunction-sections -fdata-sections \
+              -I. -I../unoui -I../unosched -I../unocxx \
+              -DUNO_PC64 -DUNO_COLOR=1 -DUNO_UUI $DBGDEF ${UNO_EXTRA:-}"
+        "$CC" $CFLAGS -I../unosched -ffunction-sections -fdata-sections \
+            -c -o build/cxx/unocxx_os.o ../unocxx/cxx_os.c
+        "$CXX" $CXXF -c -o build/cxx/unocxx_rt.o ../unocxx/cxx_rt.cpp
+        # cxx_module NAME OUT.UNO HEADER-FLAGS SOURCE...
+        cxx_module() {
+            _n=$1; _out=$2; _fl=$3; shift 3
+            _objs=""
+            for _s in "$@"; do
+                _o="build/cxx/${_n}_$(basename "$_s" | sed 's/\.[^.]*$//').o"
+                case "$_s" in
+                    *.c) "$CC" $UCF -c -o "$_o" "$_s" ;;
+                    *)   "$CXX" $CXXF -c -o "$_o" "$_s" ;;
+                esac
+                _objs="$_objs $_o"
+            done
+            "$LD" -r -o "build/cxx/$_n.r.o" $_objs build/cxx/unocxx_os.o \
+                build/cxx/unocxx_rt.o \
+                --start-group "$CXXA_STD" "$CXXA_SUP" "$CXXA_GCC" --end-group
+            # The app descriptor is a static nothing references, so section GC
+            # would drop it: make it global and name it as a GC root below.
+            # (C++ mangles a file-static: _ZL18uno_app_desc_block.)
+            _keep=""
+            _ds=$("$NM" "build/cxx/$_n.r.o" | awk '$3 ~ /uno_app_desc_block$/ {print $3; exit}')
+            if [ -n "$_ds" ]; then
+                "$OBJCOPY" --globalize-symbol="$_ds" "build/cxx/$_n.r.o"
+                _keep="-Wl,--undefined=$_ds"
+            fi
+            "$NM" "build/cxx/$_n.r.o" > "build/cxx/$_n.nm"
+            "$PY" tools/mkcxx.py "build/cxx/$_n.nm" build/apps/kexports.txt \
+                "build/cxx/$_n.syms" "build/cxx/${_n}_imp.s" "$_n"
+            "$PY" tools/mkuno.py thunks "build/cxx/$_n.syms" "build/cxx/${_n}_thunks.s"
+            "$CC" -c -o "build/cxx/${_n}_thunks.o" "build/cxx/${_n}_thunks.s"
+            "$CC" -c -o "build/cxx/${_n}_imp.o" "build/cxx/${_n}_imp.s"
+            "$CC" -shared -nostdlib -e uno_cxx_entry -Wl,--exclude-all-symbols \
+                -Wl,--gc-sections $_keep -o "build/cxx/$_n.dll" "build/cxx/$_n.r.o" \
+                "build/cxx/${_n}_thunks.o" "build/cxx/${_n}_imp.o"
+            "$PY" tools/mkuno.py convert "build/cxx/$_n.dll" "$_out" "$_fl"
+        }
+        # CXXDEMO.UNO: the runtime's own gate (S-CXX in SPEC.md)
+        cxx_module cxxdemo build/esp/APPS/CXXDEMO.UNO 1 apps/cxxdemo.cpp
+    else
+        echo "[3e] UNO_CXX=0: no C++ modules in this build"
+        rm -f build/esp/APPS/CXXDEMO.UNO     # build/esp is incremental
+    fi
     # FSHIM.UNO - the foreign-app shim TEMPLATE (pc64/UNOPKG.md).  It is the
     # one .UNO that is deliberately NOT in APPS\\: a template is not an app,
     # and a scanner that found it there would give it a desktop icon.

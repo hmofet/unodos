@@ -165,6 +165,48 @@ What a module has to know:
   logged.
 - **Tasks pause while a modal dialog is open** and resume when it closes.
 
+## C++ modules
+
+A module can be written in C++17 with the standard library. The runtime that
+makes that work is `../unocxx` (read its README for the rules: no exceptions,
+no iostreams or `std::locale`, a `std::thread` is a task). The build function
+is `cxx_module` in `build.sh`:
+
+```sh
+cxx_module myapp build/esp/APPS/MYAPP.UNO 1 apps/myapp.cpp
+```
+
+It partially links the module's objects with unocxx and the parts of
+libstdc++, libsupc++ and libgcc they use, so the standard library lives inside
+the module and only C names cross into the kernel. `tools/mkcxx.py` checks
+those names against `kExports` the way the C pipeline's import assert does.
+`UNO_CXX=0 ./build.sh` builds without any C++ module (and without needing
+`g++`). The reference module is `apps/cxxdemo.cpp` (`APPS\CXXDEMO.UNO`).
+
+C headers included from C++ go inside `extern "C" { }`; the module's entry is
+`extern "C" const UnoUuiApp *uno_app_main(void *)` as in C. unocxx's own entry
+runs the static constructors first.
+
+## When a module fails
+
+A module stops itself with `uno_mod_fail("why")` (`uno_modfail.h`). `abort()`
+called from a module means the same, and a C++ module's standard library ends
+there too on a failed allocation, a bad index or any other error it was
+compiled to throw. The machine does not stop:
+
+- on the main flow, the shell's frame loop arms a guard every iteration, so
+  whatever path led into the module (a hook, a canvas callback) is abandoned
+  back to the loop;
+- in a task, the task ends and the failure waits for the next frame;
+- either way the shell kills the module's other tasks, never calls it again,
+  and replaces a unoui-class app's window with a notice giving the reason.
+  Closing the notice and opening the app again loads a fresh copy.
+
+The culprit is identified by the caller's address (the loader keeps every
+module's range), so a module cannot fail on another's behalf, and `abort()`
+from kernel code is still a panic. Not reclaimed: the failed copy's heap
+blocks and arena pages, until reboot.
+
 ## Verification
 
 - `python3 tools/appdesc_test.py`: mkuno's validator rejects what it promises
@@ -185,6 +227,12 @@ What a module has to know:
   wrong name. Rewritten 2026-08-07: it used to count `down` presses from the
   Start menu and had been off by one since UnoAmp joined the natives, filing
   UnoAmp as `dostris` and Runner3D as `network` without ever failing.
+- SPECTEST `S-CXX` (in every gate run): the C++ sample module's runtime
+  checks, and four deliberate failures landing where `uno_modfail.h` says.
+- `UNO_DEBUG=1 ./build.sh && python3 tools/cxx_urc.py`: the shell side of a
+  failure: the app's window becomes the notice, the desktop keeps answering,
+  reopening loads a fresh copy, a failure in one of its threads is handled on
+  the next frame. Screenshots in `shots/cxx_*.png`.
 - `python3 tools/install_test.py`: end-to-end: install to a disk (both
   modes), reboot from the installed disk alone, verify the module files on
   the installed ESP offline (mtools) and open a `.UNO` app on the installed

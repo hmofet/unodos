@@ -53,6 +53,7 @@ re-home"). Ownership is of the CODE; the whole OS is a shared goal.
 | toolkits (uno3d / unoui / sound) | their headers | `uno3d*`, `pc64_uui*`, `snd_*`, `hdaudio/ac97` |
 | unojs (standalone JavaScript engine) | `unojs/UNOJS.md`, `unojs/unojs.h` | `unojs/*` |
 | unosched (concurrency: tasks, the scheduler, locks and conditions, jobs) | `unosched/README.md`, `uno_task.h`, `uno_sync.h`; `S-TSK` in `pc64/SPEC.md`; `docs/CONTRACT-ARCH.md` section 10 | `unosched/*`, `pc64/pc64_tasks.*` |
+| unocxx (the C++ runtime for `.UNO` modules: what libstdc++ asks of an OS, the C++ module build step) and module failure (`uno_mod_fail`, the guard the shell arms) | `unocxx/README.md`, `pc64/uno_modfail.h`, `pc64/MODULES.md` "C++ modules"; `S-CXX` in `pc64/SPEC.md` | `unocxx/*`, `pc64/tools/mkcxx.py`, `pc64/apps/cxxdemo.cpp`, `pc64/uno_modfail.h`; the registry and failure path in `pc64_modload.c` and the guard in `pc64_uui.c` are additions to those files |
 | quickjs engine option (vendored quickjs-ng + freestanding port + browser backend) | `pc64/quickjs/VENDOR.md`, `docs/BROWSER-ENGINE2-PLAN.md` | `pc64/quickjs/*`, `pc64/qjsweb.c` |
 | csslib (vendored MIT CSS stack: libcss + libparserutils + libwapcaplet + port layer) | `csslib/VENDOR.md`, `docs/BROWSER-ENGINE2-PLAN.md` | `csslib/*` |
 | unoweb (DOM / HTML / CSS / layout / paint) | `unoweb/UNOWEB.md`, `unoweb/unoweb.h` | `unoweb/*`, `pc64/webjs.c` |
