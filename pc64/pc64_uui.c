@@ -64,6 +64,9 @@ void pc64_clock_tick(void);
 #include "uno_appdesc.h"     /* what a .UNO says about itself                    */
 #include "uno_devmgr.h"      /* UNO_MODF_DRV: a driver is not a desktop app      */
 #include "pyhost.h"          /* Python-runtime + Python-app module tiers         */
+#include "uno_modfail.h"      /* a module that fails is closed, not the machine   */
+#include "unolog.h"
+#include "../unosched/uno_task.h"   /* reaping a failed module's tasks          */
 #include "installer.h"       /* install to a local disk (the Install app) */
 #include "blkdev.h"          /* native block layer (System readout) */
 #include "fat.h"             /* native FAT mounts (System readout) */
@@ -151,6 +154,9 @@ typedef struct {
     char path[40];               /* AK_UUIMOD: full path, as found             */
     const UnoUuiApp *iface;      /* AK_UUIMOD: resolved on first open          */
     unsigned char tried;         /* AK_UUIMOD: load attempted                  */
+    char failmsg[120];           /* AK_UUIMOD: why it stopped (uno_modfail.h);
+                                    set = its window is the notice, and closing
+                                    that window lets the next open reload it   */
     short ordinal;               /* AK_NATIVE / AK_BRIDGE: index into its table*/
     short pref_w, pref_h;        /* declared window size, 0 = shell default    */
 } app_slot;
@@ -212,6 +218,7 @@ static unoui_window g_desk;               /* bare/bottom: the desktop-icon layer
 static unoui_window g_task;               /* bare/top: the taskbar */
 static unoui_window g_win[APPS_MAX];
 static int          g_built[APPS_MAX], g_open[APPS_MAX];
+static uno_modguard g_loop_guard;   /* the main loop's module guard (uno_modfail.h) */
 static int          g_dirty = 1;
 
 /* ---- lid-close deep-idle sleep (ACPI) -------------------------------------
@@ -3536,6 +3543,17 @@ static void build_legacy(int a)
             g_win[a].title = g_app[a].name;
             return;
         }
+        if (g_app[a].failmsg[0]) {     /* it was running and failed */
+            int nw = fb_text_w(g_app[a].failmsg) + 40;
+            if (nw < 440) nw = 440;
+            if (nw > FB_W - 32) nw = FB_W - 32;    /* a longer reason is cut */
+            unoui_window_init(&g_win[a], app_name(a), 16, 40, nw, 112);
+            unoui_add_label(&g_win[a], 8, 10, "This app stopped:");
+            unoui_add_label(&g_win[a], 8, 28, g_app[a].failmsg);
+            unoui_add_label(&g_win[a], 8, 46,
+                            "Close this window, then open the app again to restart it.");
+            return;
+        }
         /* Missing, or present and refused to load.  Those are different
          * problems - "ships without it" versus "the loader rejected it" - and
          * they used to read identically.  Note the labels point at strings that
@@ -4287,8 +4305,12 @@ static void close_app(int a)
                                         re-enters this function and lands on
                                         the g_open test above, which is already
                                         0 by now - so exactly one teardown. */
-    else if (g_app[a].kind == AK_UUIMOD)
-        { const UnoUuiApp *m = app_iface(a); if (m && m->closed) m->closed(); }
+    else if (g_app[a].kind == AK_UUIMOD) {
+        if (g_app[a].failmsg[0]) {
+            /* the notice is going: the next open loads a fresh copy */
+            g_app[a].failmsg[0] = 0; g_app[a].tried = 0; g_built[a] = 0;
+        } else { const UnoUuiApp *m = app_iface(a); if (m && m->closed) m->closed(); }
+    }
     else if (a == EX_PYAPP)  { if (g_pyapp) { unoscript_app_caps_end();
                                  if (g_pyapp->closed) g_pyapp->closed();
                                  if (g_pyrt) g_pyrt->unload();
@@ -4309,6 +4331,55 @@ static void close_app(int a)
     rebuild_taskbar();
     session_save();                     /* remember the open set for next boot */
     g_dirty = 1;
+}
+
+/* A loaded module failed (uno_modfail.h): it called uno_mod_fail, or abort(),
+ * or its C++ runtime hit an error it was compiled to throw. Whatever was on the
+ * call stack into it has already been abandoned. Here: kill the tasks whose
+ * code it holds, stop every path that would call it again, and close its
+ * windows - a unoui-class app's window comes straight back as a notice saying
+ * why, so the reason is on screen and not only in the log. */
+static void shell_mod_failures(void)
+{
+    uno_modfailure f;
+    while (uno_mod_failure_take(&f)) {
+        const unsigned char *lo = f.base, *hi = f.end;
+        int a, hit = 0;
+        unsigned bridge;
+        uno_task_kill_range(lo, hi);
+        fb_reset_clip();               /* a draw callback may have died mid-clip */
+        for (a = 0; a < NAPPS; a++) {
+            const unsigned char *p = (const unsigned char *)g_app[a].iface;
+            int j;
+            if (g_app[a].kind != AK_UUIMOD || !p || p < lo || p >= hi) continue;
+            g_app[a].iface = 0; g_app[a].tried = 1;      /* never call it again */
+            hit = 1;
+            if (!g_open[a]) {          /* no window: the next open reloads it    */
+                g_app[a].tried = 0; g_built[a] = 0;
+                continue;
+            }
+            /* close FIRST, with no failmsg yet: close_app reads a set failmsg
+             * as "the notice is closing" and would reload the module at once */
+            close_app(a);              /* closed() is NOT called: iface is gone  */
+            for (j = 0; j < (int)sizeof g_app[a].failmsg - 1 && f.why[j]; j++)
+                g_app[a].failmsg[j] = f.why[j];
+            g_app[a].failmsg[j] = 0;
+            g_built[a] = 0;
+            open_app(a);               /* rebuilt as the notice                  */
+        }
+        if (g_pyrt && (const unsigned char *)g_pyrt >= lo && (const unsigned char *)g_pyrt < hi) {
+            g_pyapp = 0;               /* close_app must not call into it */
+            g_pyrt = 0; g_pyrt_tried = 0;   /* the next Python run reloads it */
+            if (g_open[EX_PYAPP]) close_app(EX_PYAPP);
+            hit = 1;
+        }
+        bridge = unoapp_forget(lo, hi);
+        if (bridge & UNOAPP_FAIL_USER) { if (g_open[EX_USERAPP]) close_app(EX_USERAPP); hit = 1; }
+        for (a = 0; a < UNOAPP_COUNT; a++)
+            if ((bridge & (1u << a)) && g_open[NNATIVE + a]) { close_app(NNATIVE + a); hit = 1; }
+        if (!hit) unolog(LOG_WARNING, LF_UI, "failed module %s had no window open", f.file);
+        g_dirty = 1;
+    }
 }
 
 /* Esc (and F12) while something owns the whole screen.
@@ -7084,7 +7155,14 @@ int main(void)
     fmt_clock(0);                                    /* tray clock ready now */
     fmt_batt();                                      /* tray battery (ACPI)  */
     fmt_net();                                       /* tray LAN chip        */
-    session_load();                     /* reopen last session (or Control Panel) */
+    /* a module that fails while the session is being restored (a static
+     * constructor, an opened() hook) is closed like any other; the rest of the
+     * restore is skipped and the desktop comes up */
+    if (!__builtin_setjmp(g_loop_guard.jb)) {
+        uno_modguard_base(&g_loop_guard);
+        session_load();                 /* reopen last session (or Control Panel) */
+    }
+    uno_modguard_base(0);
 
     memset(&tick, 0, sizeof tick); tick.kind = UI_EV_TICK;
     /* the animation clock, armed for the frame loop below. Installing the hook
@@ -7109,6 +7187,14 @@ int main(void)
 #endif
     for (;;) {
         int la, cursor_only = 0;
+        /* The module guard (uno_modfail.h), re-armed every iteration. A module
+         * that fails on the main flow - in any hook, any canvas callback, any
+         * path this loop takes into it - lands here with the rest of the
+         * iteration abandoned, and the loop carries on without it. A failure
+         * inside a task arrives through the same queue on the next pass. */
+        if (__builtin_setjmp(g_loop_guard.jb)) g_dirty = 1;
+        uno_modguard_base(&g_loop_guard);
+        shell_mod_failures();
         uno_dbg_heartbeat();            /* debug build: the watchdog's liveness */
         { void uno_vmm_tick(void); uno_vmm_tick(); }
                                         /* unovirt: one budgeted slice of any

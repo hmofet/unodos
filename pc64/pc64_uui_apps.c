@@ -334,6 +334,27 @@ void unoapp_user_close(void)
      * the next Run replaces it wholesale */
 }
 
+/* A module whose image is [lo, hi) has failed (../pc64/uno_modfail.h): never
+ * call into it again. The cached interfaces are dropped and the slot is
+ * marked tried, so a bridge app's window shows nothing rather than re-entering
+ * dead code; the module stays resident (the arena cannot return it) until the
+ * next boot. Returns which windows the shell should close: bit i = bridge app
+ * i, UNOAPP_FAIL_USER = the user slot. */
+unsigned unoapp_forget(const void *lo, const void *hi)
+{
+    const char *l = (const char *)lo, *h = (const char *)hi;
+    unsigned hit = 0;
+    int i;
+    for (i = 0; i < UNOAPP_COUNT; i++) {
+        const char *p = (const char *)gIface[kProc[i]];
+        if (p && p >= l && p < h) { gIface[kProc[i]] = 0; gTried[kProc[i]] = 1; hit |= 1u << i; }
+    }
+    if (gUserIface && (const char *)gUserIface >= l && (const char *)gUserIface < h) {
+        gUserIface = 0; gUserLive = false; hit |= UNOAPP_FAIL_USER;
+    }
+    return hit;
+}
+
 int  unoapp_user_live(void) { return gUserIface != 0; }
 const char *unoapp_user_title(void)
 { return (gUserIface && gUserIface->win_title) ? gUserIface->win_title : "My App"; }

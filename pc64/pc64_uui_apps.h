@@ -34,4 +34,8 @@ void        unoapp_user_paint(unoui_rect r);
 int         unoapp_user_input(const unoui_event *ev);
 void        unoapp_user_tick(void);
 
+/* a failed module (uno_modfail.h): stop calling it; which windows to close */
+#define UNOAPP_FAIL_USER 0x80000000u
+unsigned unoapp_forget(const void *lo, const void *hi);
+
 #endif
