@@ -582,9 +582,13 @@ int uno_pc64_detached(void);                       /* uefi_main.c (M3) */
  * EfiLoaderCode allocation stays ours - and stays executable - after EBS;
  * a .bss array might sit in pages the firmware's image protection marked
  * NX).  try_detach() calls the reserve right before ExitBootServices. */
+#ifndef MOD_ARENA_PAGES                            /* a port may size its own: */
 #define MOD_ARENA_PAGES 2048u                      /* 8 MB: UnoCode (1.6 MB) and a
                                                       C++ module like Mammoth (0.9 MB)
-                                                      resident together, with room */
+                                                      resident together, with room.
+                                                      cosmo64 keeps 4 MB (no C++
+                                                      modules there; build.sh) */
+#endif
 static unsigned char *gModArena;
 static unsigned long  gModArenaUsed;
 
@@ -762,8 +766,52 @@ void uno_mod_fail_at(const void *ra, const char *why)
         for (;;) { }
     }
     if (!g->base) gGuard = g->prev;            /* a pushed guard is spent     */
-    __builtin_longjmp(g->jb, 1);
+    UNO_GUARD_LONGJMP(g->jb);
 }
+
+#if defined(__aarch64__)
+/* The guard's setjmp/longjmp on aarch64 (uno_modfail.h says why it is not
+ * the compiler's). Buffer: x19..x28 (0-72), x29 x30 (80), sp (96), d8..d15
+ * (104-160): 21 words. setjmp returns 0; longjmp restores the registers and
+ * stack of that call and returns 1 from it. */
+__asm__(
+"    .text\n"
+"    .globl uno_guard_setjmp\n"
+"    .p2align 2\n"
+"uno_guard_setjmp:\n"
+"    stp  x19, x20, [x0, #0]\n"
+"    stp  x21, x22, [x0, #16]\n"
+"    stp  x23, x24, [x0, #32]\n"
+"    stp  x25, x26, [x0, #48]\n"
+"    stp  x27, x28, [x0, #64]\n"
+"    stp  x29, x30, [x0, #80]\n"
+"    mov  x9, sp\n"
+"    str  x9, [x0, #96]\n"
+"    stp  d8,  d9,  [x0, #104]\n"
+"    stp  d10, d11, [x0, #120]\n"
+"    stp  d12, d13, [x0, #136]\n"
+"    stp  d14, d15, [x0, #152]\n"
+"    mov  x0, #0\n"
+"    ret\n"
+"    .globl uno_guard_longjmp\n"
+"    .p2align 2\n"
+"uno_guard_longjmp:\n"
+"    ldp  x19, x20, [x0, #0]\n"
+"    ldp  x21, x22, [x0, #16]\n"
+"    ldp  x23, x24, [x0, #32]\n"
+"    ldp  x25, x26, [x0, #48]\n"
+"    ldp  x27, x28, [x0, #64]\n"
+"    ldp  x29, x30, [x0, #80]\n"
+"    ldr  x9, [x0, #96]\n"
+"    mov  sp, x9\n"
+"    ldp  d8,  d9,  [x0, #104]\n"
+"    ldp  d10, d11, [x0, #120]\n"
+"    ldp  d12, d13, [x0, #136]\n"
+"    ldp  d14, d15, [x0, #152]\n"
+"    mov  x0, #1\n"
+"    ret\n"
+);
+#endif
 
 /* the export: the culprit is whoever called */
 __attribute__((noinline)) void uno_mod_fail(const char *why)

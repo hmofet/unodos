@@ -7180,7 +7180,7 @@ int main(void)
     /* a module that fails while the session is being restored (a static
      * constructor, an opened() hook) is closed like any other; the rest of the
      * restore is skipped and the desktop comes up */
-    if (!__builtin_setjmp(g_loop_guard.jb)) {
+    if (!UNO_GUARD_SETJMP(g_loop_guard.jb)) {
         uno_modguard_base(&g_loop_guard);
         session_load();                 /* reopen last session (or Control Panel) */
     }
@@ -7214,7 +7214,7 @@ int main(void)
          * path this loop takes into it - lands here with the rest of the
          * iteration abandoned, and the loop carries on without it. A failure
          * inside a task arrives through the same queue on the next pass. */
-        if (__builtin_setjmp(g_loop_guard.jb)) g_dirty = 1;
+        if (UNO_GUARD_SETJMP(g_loop_guard.jb)) g_dirty = 1;
         uno_modguard_base(&g_loop_guard);
         shell_mod_failures();
         uno_dbg_heartbeat();            /* debug build: the watchdog's liveness */

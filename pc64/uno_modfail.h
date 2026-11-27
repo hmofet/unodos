@@ -44,21 +44,36 @@ int  uno_mod_owner(const void *addr);
  * abort() uses this; uno_mod_fail is this with its own return address) */
 void uno_mod_fail_at(const void *ra, const char *why) __attribute__((noreturn));
 
-/* A guard is a __builtin_setjmp buffer on the guard stack. The shell arms ONE
- * base guard at the top of every frame-loop iteration:
+/* A guard is a setjmp buffer on the guard stack (UNO_GUARD_SETJMP below). The
+ * shell arms ONE base guard at the top of every frame-loop iteration:
  *
  *     static uno_modguard g;
  *     for (;;) {
- *         if (__builtin_setjmp(g.jb)) handle_failures();   (a module failed)
+ *         if (UNO_GUARD_SETJMP(g.jb)) handle_failures();   (a module failed)
  *         uno_modguard_base(&g);
  *         ...
  *
- * A failure on the main flow lands there. __builtin_setjmp has to be in the
+ * A failure on the main flow lands there. The setjmp has to be in the
  * frame that stays alive, which is why this is a macro-shaped protocol and not
  * a function. Pushed guards nest above the base for a call site that needs to
  * resume where it was (S-CXX uses one to call a module that fails on purpose). */
+/* x86-64: GCC's __builtin_setjmp (five words: frame, resume address, stack,
+ * and spare). aarch64: clang has no __builtin_setjmp for that target, so
+ * pc64_modload.c carries a pair of its own (the AAPCS64 callee-saved set -
+ * x19-x28, x29, x30, sp, d8-d15 - the same set uno_task.c's switch saves). */
+#if defined(__aarch64__)
+#define UNO_GUARD_WORDS 21
+int  uno_guard_setjmp(void **jb) __attribute__((returns_twice));
+void uno_guard_longjmp(void **jb) __attribute__((noreturn));
+#define UNO_GUARD_SETJMP(jb)  uno_guard_setjmp(jb)
+#define UNO_GUARD_LONGJMP(jb) uno_guard_longjmp(jb)
+#else
+#define UNO_GUARD_WORDS 5
+#define UNO_GUARD_SETJMP(jb)  __builtin_setjmp(jb)
+#define UNO_GUARD_LONGJMP(jb) __builtin_longjmp((jb), 1)
+#endif
 typedef struct uno_modguard {
-    void *jb[5];                       /* __builtin_setjmp's buffer           */
+    void *jb[UNO_GUARD_WORDS];         /* UNO_GUARD_SETJMP's buffer           */
     struct uno_modguard *prev;
     int   base;
 } uno_modguard;
@@ -68,7 +83,7 @@ void uno_modguard_push(uno_modguard *g);
 void uno_modguard_pop(uno_modguard *g);
 /* if (UNO_MODGUARD_TRY(g)) { call the module; uno_modguard_pop(&g); }
  * else { it failed; the guard is already popped } */
-#define UNO_MODGUARD_TRY(g) (uno_modguard_push(&(g)), __builtin_setjmp((g).jb) == 0)
+#define UNO_MODGUARD_TRY(g) (uno_modguard_push(&(g)), UNO_GUARD_SETJMP((g).jb) == 0)
 
 /* The failures waiting for the shell, oldest first. 1 = *out filled. */
 typedef struct {
