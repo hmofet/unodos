@@ -275,12 +275,15 @@ __asm__(
  * string helpers, and a compact snprintf/vsnprintf.  Shared with C apps.
  * ======================================================================== */
 long long llabs(long long v) { return v < 0 ? -v : v; }
-#ifdef UNO_DEBUG
-void uno_dbg_panic(const char *why);
-void abort(void) { uno_dbg_panic("abort() called"); for (;;) { } }
-#else
-void abort(void) { for (;;) { } }
-#endif
+/* abort(): from a loaded module it is a MODULE failure - the shell closes
+ * that app and the machine carries on; from the kernel it is what it always
+ * was, a panic (debug) or a halt (production). uno_mod_fail_at tells the two
+ * apart by the caller's address (pc64_modload.c, uno_modfail.h). */
+void uno_mod_fail_at(const void *ra, const char *why) __attribute__((noreturn));
+__attribute__((noinline)) void abort(void)
+{
+    uno_mod_fail_at(__builtin_return_address(0), "abort() called");
+}
 
 char *strrchr(const char *s, int c)
 { const char *last = 0; do { if (*s == (char)c) last = s; } while (*s++); return (char *)last; }

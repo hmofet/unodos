@@ -29,6 +29,7 @@
 #include "unovirt_mgr.h"     /* appliances: the manager surface VMGR.UNO uses */
 #include "pc64_pkg.h"        /* unopkg: the two calls a foreign-app shim makes */
 #include "../unosched/uno_task.h"   /* tasks: exported below, reaped at unload */
+#include "uno_modfail.h"     /* recoverable module failure: the registry below */
 #include "pc64_fs.h"
 #include "uno_binds.h"    /* uno.bind_* / uno.pref_* exports */
 #include "fat.h"
@@ -130,6 +131,38 @@ static void uno_pc64_code_sync(const void *p, unsigned long n) { (void)p; (void)
  * thunks cannot express data imports); keep this the union of what the apps
  * actually reference plus the stable Toolbox/libc surface.  build.sh greps
  * the KX() names out of this file to verify every module import resolves. */
+/* The C library additions of 2026-11-27 (pc64_libc.c, pc64_tasks.c), declared
+ * here rather than in include/: kernel code keeps the inline ctype.h and the
+ * single-precision math.h it was written against; these are for modules. */
+double strtod(const char *, char **);
+char  *strerror(int);
+int    rand_s(unsigned int *);
+unsigned long long uno_time_us(void);
+unsigned long long uno_time_wall_us(void);
+int isalnum(int), isalpha(int), isdigit(int), isxdigit(int), isspace(int),
+    isupper(int), islower(int), isprint(int), isgraph(int), iscntrl(int),
+    ispunct(int), isblank(int), tolower(int), toupper(int);
+unsigned short towlower(unsigned short), towupper(unsigned short);
+int iswupper(unsigned short), iswlower(unsigned short), iswdigit(unsigned short),
+    iswxdigit(unsigned short), iswspace(unsigned short), iswalpha(unsigned short),
+    iswalnum(unsigned short), iswpunct(unsigned short), iswprint(unsigned short),
+    iswcntrl(unsigned short), iswgraph(unsigned short), iswblank(unsigned short);
+unsigned long wcslen(const unsigned short *);
+int  wcscmp(const unsigned short *, const unsigned short *);
+int  wcsncmp(const unsigned short *, const unsigned short *, unsigned long);
+unsigned short *wcschr(const unsigned short *, unsigned short);
+unsigned short *wmemcpy(unsigned short *, const unsigned short *, unsigned long);
+unsigned short *wmemmove(unsigned short *, const unsigned short *, unsigned long);
+unsigned short *wmemset(unsigned short *, unsigned short, unsigned long);
+int  wmemcmp(const unsigned short *, const unsigned short *, unsigned long);
+unsigned short *wmemchr(const unsigned short *, unsigned short, unsigned long);
+double fabs(double), floor(double), ceil(double), fmod(double, double),
+       sqrt(double), exp(double), log(double), log10(double), log2(double),
+       pow(double, double), sin(double), cos(double), tan(double), atan(double),
+       atan2(double, double), asin(double), acos(double), trunc(double),
+       round(double), hypot(double, double), modf(double, double *),
+       ldexp(double, int), frexp(double, int *);
+
 #define KX(n) { #n, (void *)&n }
 /* unodevices - the introspection surface PYRT's uno.devices()/uno.pci() call */
 int devmgr_list_str(char *, int);
@@ -414,6 +447,26 @@ static const struct { const char *name; void *addr; } kExports[] = {
     KX(uno_task_count), KX(uno_task_stat),
     KX(uno_task_lock), KX(uno_task_trylock), KX(uno_task_unlock),
     KX(uno_task_cond_wait), KX(uno_task_cond_wait_ms), KX(uno_task_cond_signal),
+    /* ---- C++ modules (../unocxx/README.md) and the C library they reach ----
+     * A module's failure (uno_modfail.h): the module names itself by calling
+     * from its own code, so it cannot fail on another's behalf. The clocks
+     * std::chrono and timed waits read. Then the C library a module compiled
+     * against MinGW's headers names, every one of them ordinary C that a C
+     * module may import too (pc64_libc.c, "The rest of the C library"). */
+    KX(uno_mod_fail), KX(uno_time_us), KX(uno_time_wall_us),
+    KX(strtod), KX(strerror), KX(rand_s),
+    KX(isalnum), KX(isalpha), KX(isdigit), KX(isxdigit), KX(isspace),
+    KX(isupper), KX(islower), KX(isprint), KX(isgraph), KX(iscntrl),
+    KX(ispunct), KX(isblank), KX(tolower), KX(toupper),
+    KX(towlower), KX(towupper), KX(iswupper), KX(iswlower), KX(iswdigit),
+    KX(iswxdigit), KX(iswspace), KX(iswalpha), KX(iswalnum), KX(iswpunct),
+    KX(iswprint), KX(iswcntrl), KX(iswgraph), KX(iswblank),
+    KX(wcslen), KX(wcscmp), KX(wcsncmp), KX(wcschr),
+    KX(wmemcpy), KX(wmemmove), KX(wmemset), KX(wmemcmp), KX(wmemchr),
+    KX(fabs), KX(floor), KX(ceil), KX(fmod), KX(sqrt), KX(exp), KX(log),
+    KX(log10), KX(log2), KX(pow), KX(sin), KX(cos), KX(tan), KX(atan),
+    KX(atan2), KX(asin), KX(acos), KX(trunc), KX(round), KX(hypot),
+    KX(modf), KX(ldexp), KX(frexp),
 };
 #define NEXPORT ((int)(sizeof kExports / sizeof kExports[0]))
 
@@ -551,6 +604,133 @@ void uno_modload_reserve(void)
     }
 }
 
+/* ---- the module registry: which image holds an address ---------------------
+ * Every placed module, by address range. uno_mod_fail() reads the culprit off
+ * its return address with this, so a module cannot fail in another's name and
+ * the kernel's abort() can tell a module caller from a kernel one
+ * (uno_modfail.h). A slot reused for a new image drops the old entry. */
+#define MOD_REG_MAX 48
+static struct {
+    const unsigned char *base, *end;
+    char file[16];
+    unsigned char failed;
+} gModReg[MOD_REG_MAX];
+
+static void mod_reg_drop(const unsigned char *base)
+{
+    int i;
+    for (i = 0; i < MOD_REG_MAX; i++)
+        if (gModReg[i].base == base) gModReg[i].base = gModReg[i].end = 0;
+}
+
+static void mod_reg_add(const char *file, const unsigned char *base, unsigned long np)
+{
+    int i, j = 0;
+    const char *b = file ? file : "?", *p;
+    mod_reg_drop(base);                       /* a reused slot: new tenant   */
+    for (p = b; *p; p++) if (*p == '\\' || *p == '/') b = p + 1;
+    for (i = 0; i < MOD_REG_MAX; i++)
+        if (!gModReg[i].base) {
+            gModReg[i].base = base; gModReg[i].end = base + (np << 12);
+            while (b[j] && j < 15) { gModReg[i].file[j] = b[j]; j++; }
+            gModReg[i].file[j] = 0;
+            gModReg[i].failed = 0;
+            return;
+        }
+    /* full: the module still runs; a failure in it is then a panic, which is
+     * what every module failure was before this registry existed */
+}
+
+int uno_mod_owner(const void *addr)
+{
+    const unsigned char *a = (const unsigned char *)addr;
+    int i;
+    for (i = 0; i < MOD_REG_MAX; i++)
+        if (gModReg[i].base && a >= gModReg[i].base && a < gModReg[i].end) return i;
+    return -1;
+}
+
+int uno_mod_failed(const void *addr)
+{
+    int i = uno_mod_owner(addr);
+    return i >= 0 && gModReg[i].failed;
+}
+
+/* ---- failure and recovery (uno_modfail.h) ---------------------------------- */
+static uno_modguard *gGuard;               /* top of the guard stack          */
+#define MOD_FAIL_Q 4
+static uno_modfailure gFailQ[MOD_FAIL_Q];
+static int gFailN;
+
+void uno_modguard_base(uno_modguard *g)
+{
+    if (g) { g->prev = 0; g->base = 1; }
+    gGuard = g;
+}
+void uno_modguard_push(uno_modguard *g) { g->prev = gGuard; g->base = 0; gGuard = g; }
+void uno_modguard_pop(uno_modguard *g)  { if (gGuard == g) gGuard = g->prev; }
+
+int uno_mod_failure_take(uno_modfailure *out)
+{
+    int i;
+    if (!gFailN) return 0;
+    *out = gFailQ[0];
+    for (i = 1; i < gFailN; i++) gFailQ[i - 1] = gFailQ[i];
+    gFailN--;
+    return 1;
+}
+
+void uno_dbg_panic(const char *why);
+
+void uno_mod_fail_at(const void *ra, const char *why)
+{
+    int m = uno_mod_owner(ra);
+    uno_modguard *g;
+    if (!why) why = "(no reason given)";
+    if (m < 0) {
+        /* not a module: the kernel's own abort, which stays a panic */
+        unolog(LOG_CRIT, LF_KERNEL, "kernel abort: %s", why);
+#ifdef UNO_DEBUG
+        uno_dbg_panic(why);
+#endif
+        for (;;) { }
+    }
+    unolog(LOG_ERR, LF_APP, "module %s failed: %s", gModReg[m].file, why);
+    gModReg[m].failed = 1;
+    if (gFailN < MOD_FAIL_Q) {
+        uno_modfailure *f = &gFailQ[gFailN++];
+        int j;
+        for (j = 0; j < 15 && gModReg[m].file[j]; j++) f->file[j] = gModReg[m].file[j];
+        f->file[j] = 0;
+        for (j = 0; j < (int)sizeof f->why - 1 && why[j]; j++) f->why[j] = why[j];
+        f->why[j] = 0;
+        f->base = gModReg[m].base; f->end = gModReg[m].end;
+        f->in_task = uno_task_self() != 0;
+    }
+    { UnoAutoModEv ev; ev.file = gModReg[m].file; ev.ok = 0;
+      unoauto_hook_fire("mod.fail", &ev); }
+    if (uno_task_self())
+        uno_task_exit();     /* a task's stack is its own: end it; the shell
+                                reaps the rest on its next frame            */
+    g = gGuard;
+    if (!g) {
+        unolog(LOG_CRIT, LF_KERNEL, "module %s failed with no guard set: %s",
+               gModReg[m].file, why);
+#ifdef UNO_DEBUG
+        uno_dbg_panic(why);
+#endif
+        for (;;) { }
+    }
+    if (!g->base) gGuard = g->prev;            /* a pushed guard is spent     */
+    __builtin_longjmp(g->jb, 1);
+}
+
+/* the export: the culprit is whoever called */
+__attribute__((noinline)) void uno_mod_fail(const char *why)
+{
+    uno_mod_fail_at(__builtin_return_address(0), why);
+}
+
 static unsigned char *mod_alloc(unsigned long np)
 {
     EFI_SYSTEM_TABLE *ST = (EFI_SYSTEM_TABLE *)uno_pc64_st();
@@ -571,6 +751,7 @@ static void mod_free(unsigned char *base, unsigned long np)
 {
     EFI_SYSTEM_TABLE *ST = (EFI_SYSTEM_TABLE *)uno_pc64_st();
     if (!base) return;
+    mod_reg_drop(base);
     if (gModArena && base >= gModArena &&
         base < gModArena + (MOD_ARENA_PAGES << 12)) {
         /* bump arena: only the most recent allocation can be returned */
@@ -587,7 +768,7 @@ static void mod_free(unsigned char *base, unsigned long np)
  * placement: 0 = the ordinary path (AllocatePages / bump arena), else a
  * fixed region of `atpages` pages (the user slot).  On success *flags_out
  * (if given) carries UnoModHdr.flags. */
-static void *mod_instantiate(long n, unsigned short *flags_out,
+static void *mod_instantiate(const char *file, long n, unsigned short *flags_out,
                              unsigned char *at, unsigned long atpages,
                              unsigned char **base_out, unsigned long *np_out)
 {
@@ -655,6 +836,7 @@ static void *mod_instantiate(long n, unsigned short *flags_out,
     if (flags_out) *flags_out = h->flags;
     if (base_out)  *base_out = base;
     if (np_out)    *np_out = np;
+    mod_reg_add(file, base, np);
     mdbg("modload: ok\n");
     return base + h->entry;
 }
@@ -666,7 +848,7 @@ static UnoAppEntry mod_load(const char *file)
     void *e;
     long n = mod_read(file, gModBuf, MODBUF_MAX);
     mdbg("modload: "); mdbg(file); mdbg("\n");
-    e = mod_instantiate(n, &flags, 0, 0, &base, &np);
+    e = mod_instantiate(file, n, &flags, 0, 0, &base, &np);
     if (e && (flags & UNO_MODF_UUI)) {
         /* a unoui-class module in the classic roster would be called with
          * the wrong entry signature - refuse it here, and free its pages: a
@@ -711,7 +893,7 @@ void *uno_mod_load_drv(int vol, const char *file)
     n = uno_fat_read(vol, p, gModBuf, MODBUF_MAX);
     if (n <= 0) return 0;
     mdbg("modload(drv): "); mdbg(file); mdbg("\n");
-    e = mod_instantiate(n, &flags, 0, 0, &base, &np);
+    e = mod_instantiate(file, n, &flags, 0, 0, &base, &np);
     if (e && !(flags & 0x0008)) { mdbg("modload: not a driver module\n"); mod_free(base, np); e = 0; }
     return e;
 }
@@ -971,7 +1153,7 @@ UnoUuiEntry uno_mod_load_uui(const char *file)
     void *e;
     long n = mod_read(file, gModBuf, MODBUF_MAX);
     mdbg("modload(uui): "); mdbg(file); mdbg("\n");
-    e = mod_instantiate(n, &flags, 0, 0, &base, &np);
+    e = mod_instantiate(file, n, &flags, 0, 0, &base, &np);
     if (e && !(flags & UNO_MODF_UUI)) { mdbg("modload: not a uui module\n"); mod_free(base, np); e = 0; }
     { UnoAutoModEv ev; ev.file = file; ev.ok = e != 0;
       unoauto_hook_fire("mod.load", &ev); }
@@ -989,7 +1171,7 @@ PyHostEntry uno_mod_load_pyrt(void)
     void *e;
     long n = mod_read("PYRT.UNO", gModBuf, MODBUF_MAX);
     mdbg("modload(pyrt)\n");
-    e = mod_instantiate(n, &flags, 0, 0, &base, &np);
+    e = mod_instantiate("PYRT.UNO", n, &flags, 0, 0, &base, &np);
     if (e && !(flags & UNO_MODF_PY)) { mdbg("modload: not a pyrt module\n"); mod_free(base, np); return 0; }
     return (PyHostEntry)e;
 }
@@ -1050,10 +1232,10 @@ UnoAppEntry uno_mod_load_user(int vol, const char *path)
     mdbg("modload(user): "); mdbg(path); mdbg("\n");
     if (uno_pc64_detached()) {
         if (!gUserSlot) return 0;
-        e = mod_instantiate(n, &flags, gUserSlot, USER_SLOT_PAGES,
+        e = mod_instantiate(path, n, &flags, gUserSlot, USER_SLOT_PAGES,
                             &gUserBase, &gUserNp);
     } else
-        e = mod_instantiate(n, &flags, 0, 0, &gUserBase, &gUserNp);
+        e = mod_instantiate(path, n, &flags, 0, 0, &gUserBase, &gUserNp);
     if (e && (flags & UNO_MODF_UUI)) {
         /* user apps are classic-tier only (v1) */
         mdbg("modload: user app must be classic tier\n");
@@ -1073,6 +1255,7 @@ void uno_mod_unload_user(void)
      * reuses the same pages) must not be resumed into it.  By entry address,
      * so it needs no cooperation from the module being dropped. */
     uno_task_kill_range(gUserBase, gUserBase + (gUserNp << 12));
+    mod_reg_drop(gUserBase);                     /* its addresses are nobody's */
     if (!(gUserSlot && gUserBase == gUserSlot))   /* slot loads stay resident */
         mod_free(gUserBase, gUserNp);
     gUserBase = 0; gUserNp = 0;
