@@ -1727,6 +1727,41 @@ the verdict, then makes the module fail on purpose. Absent the module (a
   open is replaced by a notice window naming the reason; closing the notice
   and opening the app again loads a fresh copy. The desktop never stops.
 
+
+---
+
+## S-RX, the system regex engine (`../unorx`)
+
+UnoCode's engine, compiled once into the kernel and exported (`uno_rx.h`).
+Its own tests run on the host in the gate (`unocode/tools/test.sh`); these
+call it through the exports a module uses.
+
+- **S-RX-01** [auto] A compiled pattern finds the leftmost match with its
+  groups' byte ranges, and a subject without one returns 0.
+- **S-RX-02** [auto] A search that runs out of its step budget returns
+  `UNO_RX_GAVEUP`, never 0 ("no match").
+- **S-RX-03** [auto] A bad pattern is refused with a reason.
+
+---
+
+## S-MAM, Mammoth on UnoDOS (`MAMMOTH.md`)
+
+Present only in an image built with `MAMMOTH_SRC` (Mammoth is a separate,
+private project); otherwise SKIP.
+
+- **S-MAM-01** [auto] `MAMMOTH.UNO` loads and hands back its interface.
+- **S-MAM-02** [auto] Mammoth's core engine checks (667 on its desktop
+  builds) all pass on this machine, run by `MAMTEST.UNO` on a task: piece
+  tree, rows, codecs, open and save through UnoDOS file handles (temporary
+  file, replace while open, in-place save), search through unorx, undo.
+- **S-MAM-03** [auto] Its tools checks (1499: external sort and dedup,
+  streaming diff, CSV, Markdown, RTF, JSON/XML) all pass.
+- **S-MAM-04** [manual, `tools/mammoth_urc.py`] Driven over URC: a typed
+  document saved through the shared Save As dialog lands with exactly that
+  text; a file over 2 GiB opened through the Open dialog, edited at both
+  ends and saved comes back out of the disk image byte for byte, and the
+  volume passes `fsck.vfat`.
+
 ---
 
 ## S-3D, uno3d software 3D pipeline (`../uno3d`)

@@ -54,6 +54,9 @@ re-home"). Ownership is of the CODE; the whole OS is a shared goal.
 | unojs (standalone JavaScript engine) | `unojs/UNOJS.md`, `unojs/unojs.h` | `unojs/*` |
 | unosched (concurrency: tasks, the scheduler, locks and conditions, jobs) | `unosched/README.md`, `uno_task.h`, `uno_sync.h`; `S-TSK` in `pc64/SPEC.md`; `docs/CONTRACT-ARCH.md` section 10 | `unosched/*`, `pc64/pc64_tasks.*` |
 | unocxx (the C++ runtime for `.UNO` modules: what libstdc++ asks of an OS, the C++ module build step) and module failure (`uno_mod_fail`, the guard the shell arms) | `unocxx/README.md`, `pc64/uno_modfail.h`, `pc64/MODULES.md` "C++ modules"; `S-CXX` in `pc64/SPEC.md` | `unocxx/*`, `pc64/tools/mkcxx.py`, `pc64/apps/cxxdemo.cpp`, `pc64/uno_modfail.h`; the registry and failure path in `pc64_modload.c` and the guard in `pc64_uui.c` are additions to those files |
+| unorx (the system regex engine: UnoCode's `uc_rx.c`, canonical upstream in unocode-desktop, compiled once into the kernel and exported) | `unorx/README.md`, `unorx/uno_rx.h`; `S-RX` in `pc64/SPEC.md` | `unorx/*`; the engine file itself is the vendored `pc64/unocode/uc_rx.c` (UnoCode lane, upstream) |
+| shell services (the shared Open / Save As dialogs, the system clipboard) | `pc64/uno_filedlg.h` | `pc64/pc64_filedlg.c`, `uno_clip_*` in `pc64_uui.c` |
+| Mammoth on UnoDOS (UPSTREAM, private: hmofet/mammoth; nothing of it is in this tree) | `pc64/MAMMOTH.md`; `S-MAM` in `pc64/SPEC.md` | the `MAMMOTH_SRC` block in `pc64/build.sh`, `pc64/tools/mammoth_urc.py` |
 | quickjs engine option (vendored quickjs-ng + freestanding port + browser backend) | `pc64/quickjs/VENDOR.md`, `docs/BROWSER-ENGINE2-PLAN.md` | `pc64/quickjs/*`, `pc64/qjsweb.c` |
 | csslib (vendored MIT CSS stack: libcss + libparserutils + libwapcaplet + port layer) | `csslib/VENDOR.md`, `docs/BROWSER-ENGINE2-PLAN.md` | `csslib/*` |
 | unoweb (DOM / HTML / CSS / layout / paint) | `unoweb/UNOWEB.md`, `unoweb/unoweb.h` | `unoweb/*`, `pc64/webjs.c` |

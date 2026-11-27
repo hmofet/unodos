@@ -626,9 +626,34 @@ Decided (arin, 2026-11-27): **one session, in order.** No parallel lanes.
 4. **Mammoth** (section 5): the platform file, the front end, the vendoring.
    The regex promotion (4.8) and the shell services (4.11) ride with this
    step. **This is the first release: FAT32, files up to 4 GiB.**
+   **BUILT 2026-11-27** (`pc64/MAMMOTH.md`, `S-RX` and `S-MAM` in
+   `pc64/SPEC.md`). Where it differs from section 5 and 4.8 / 4.11:
+   - **No vendored copy.** Mammoth's repository is private and has no
+     licence, so a generated copy under `pc64/mammoth/` would publish it.
+     `pc64/build.sh` builds `MAMMOTH.UNO` from a checkout named by
+     `MAMMOTH_SRC` instead; the UnoDOS-specific files (`platform_unodos.cpp`,
+     `regex_unodos.cpp`, the front end in `unodos/`) live in Mammoth's
+     repository. Vendoring waits for the owner's decision.
+   - **Mammoth's own checks run on the device**: `MAMTEST.UNO` runs the 667
+     core and 1499 tools checks under SPECTEST (they needed the SPECTEST guest
+     raised from 256 MB to 1 GB, and a task, because they take a minute).
+   - **The regex promotion went through upstream**: unocode-desktop gave
+     `uc_rx.c` a header of its own and `uc_rx_exec_ex` (three outcomes); the
+     kernel compiles the vendored file once and `UNOCODE.UNO` imports it. The
+     UnoCode sync that brought it also brought 20 upstream commits.
+   - **Long-name WRITING came forward from step 5**: Mammoth's own tests (and
+     anyone's file names) needed it. `fat.c` writes LFN runs with `NAME~N`
+     aliases, graded by mtools and fsck.
+   - **unocxx learned two things from a real program**: an allocation is a
+     yield point for a task whose slice is spent (C++ computes without
+     yielding), and crash reports now name module addresses
+     (`MAMTEST.UNO+0x258f9`).
+   - **Not verified**: non-ASCII case folding in regex (the engine folds
+     ASCII; documented as a limit), the NVMe and SDHCI paths for the big
+     file (QEMU's default AHCI disk only).
 5. **exFAT read**, **NTFS read**, **exFAT write** (4.3), then long-name
    writing (4.2). No Mammoth changes are expected: the engine and the handle
-   API are 64-bit from the start.
+   API are 64-bit from the start. (Long-name writing landed with step 4.)
 
 Each step lands on `master` with its own gate before the next begins, so
 `master` stays green and every step is useful on its own. Steps 1 to 3 are not
