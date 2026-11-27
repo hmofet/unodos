@@ -101,7 +101,52 @@ Symptom if you ever regress it: a raw `bdev->read(lba)` returns correct data but
 the cached read of the same LBA returns `0xFF`: mount succeeds (label comes
 from the BPB via a stack buffer) but every file read fails.
 
+## Files by handle (2026-11-27)
+
+`pc64_fs.h` "files by handle" and `fat.h` "Files by handle": open a file once,
+then read and write at any 64-bit offset, change its size, sync, and close.
+Added for the Mammoth port (`docs/MAMMOTH-PORT-PLAN.md` 4.1, 4.2) and for
+anything that streams. How it is built, in `fat.c`:
+
+- **One node per open file.** Every handle on a file shares its size, first
+  cluster and cluster map, so two handles always agree. A file is identified by
+  its directory entry's position, which FAT never moves.
+- **The cluster map.** A node records every 64th cluster of the chain as it is
+  walked, and where the last access ended. A seek near the end of a 4 GiB file
+  is an array index and at most 63 FAT hops, not a walk from the first cluster.
+- **Replace and remove while open.** `uno_fs_replace(from, to)` points `to`'s
+  entry (its long name included) at `from`'s chain and orphans any node still
+  open on the old `to`: that handle keeps reading the old bytes, and the old
+  chain is freed at its last close. Remove does the same; so does the old
+  whole-file `uno_fs_write` over a file somebody has open (it used to free the
+  chain under the reader). A crash in that window leaks clusters, nothing else.
+- **Sizes on disk** are written at `fsync` and `close`. A crash mid-write
+  leaves the old length.
+- **Long names are read** in path lookup and in `uno_fs_readdir`. A new file
+  still needs an 8.3 name (long-name writing is plan step 5); a long name that
+  does not fit is refused, never truncated.
+- **Free space** is counted once per mount, then kept current, and written to
+  the FAT32 FSInfo sector, which this driver had never updated before.
+- **From a task**, a handle read or write yields between clusters and fails
+  only if that file was truncated or the volume remounted meanwhile. The
+  path-based `uno_fs_read_at` still gives up on any write to the volume
+  (S-TSK-09).
+- **Other volume kinds** answer through a per-volume operations table in
+  `pc64_fs.c`: the RAM disk does read/write handles but no replace, remove or
+  TEMP (it has no delete); firmware volumes are read-only.
+
+Limits: FAT32 caps a file at 4 GiB - 1 byte (exFAT is plan step 5); 512-byte
+sectors only, as before.
+
 ## Verifying (headless)
+
+- `sh tools/fat_host_test.sh`: the handle layer on the host against real
+  FAT32 images made by `mkfs.vfat` (seeded with long names by mtools), graded
+  by `fsck.vfat` and by reading the results back with mtools; past 2 GiB on a
+  sparse 4.5 GiB image. In the merge gate.
+- SPECTEST `S-FH` (storage area): the same calls on the booted machine's
+  disk, from tasks, and the heap's growth (`UNO_SPEC_MEM=2048` to see it in
+  QEMU).
 
 `python3 tools/storage_test.py` (WSL/Linux; `UNO_KVM=1` to use KVM,
 `UNO_PREBUILT=1` to run an already-built self-test image without rebuilding)

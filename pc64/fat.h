@@ -82,6 +82,49 @@ int  uno_fat_mkdir(int vol, const char *path);
  * new name is already taken there. */
 int  uno_fat_rename(int vol, const char *path, const char *newname);
 
+/* ---- files by handle (2026-11-27; the Mammoth port plan, 4.1 and 4.2) -----
+ * Positional reads and writes with 64-bit offsets, truncate, a size that
+ * changes, and a replace that works while the old file is still open: its
+ * handle goes on reading the old bytes until it closes. Every handle on one
+ * file shares that file's state, so two handles always agree. Paths may use
+ * long names (a component matches a file's long name, case folded, or its
+ * 8.3 name); a NEW file needs an 8.3 name until long-name writing lands.
+ * FAT32 caps a file at 4 GiB - 1 byte; a write past that fails.
+ *
+ * A read or write from a task yields between clusters and fails (-1) only if
+ * that file was truncated or the volume remounted while it was away. A
+ * remount makes every open handle fail; close it and open again. */
+#define UNO_FO_READ   0
+#define UNO_FO_RDWR   1
+#define UNO_FO_CREATE 2          /* with RDWR: create if missing (8.3 name)   */
+#define UNO_FO_TRUNC  4          /* with RDWR: empty it                        */
+#define UNO_FO_TEMP   8          /* delete when the last handle closes         */
+typedef struct uno_fat_file uno_fat_file;
+uno_fat_file *uno_fat_open(int vol, const char *path, int mode);
+void      uno_fat_close(uno_fat_file *f);
+long long uno_fat_fsize(uno_fat_file *f);
+/* bytes moved, 0 at end of file (read), -1 on error */
+long      uno_fat_pread(uno_fat_file *f, unsigned long long off, void *buf, long n);
+long      uno_fat_pwrite(uno_fat_file *f, unsigned long long off, const void *buf, long n);
+int       uno_fat_ftruncate(uno_fat_file *f, unsigned long long size);  /* 1 = ok */
+int       uno_fat_fsync(uno_fat_file *f);              /* size + chain to disk */
+/* `from` takes `to`'s place (to's entry and long name are kept); 1 = ok */
+int       uno_fat_replace(int vol, const char *from, const char *to);
+int       uno_fat_remove(int vol, const char *path);    /* a file; 1 = ok      */
+long long uno_fat_free_bytes(int vol);                  /* first call scans    */
+
+/* directory iteration with long names (UTF-8), sizes and times */
+typedef struct {
+    char               name[256];
+    unsigned long long size;
+    unsigned char      is_dir;
+    unsigned int       mtime;        /* seconds since 1970, 0 = unknown        */
+} uno_fat_dirent;
+typedef struct uno_fat_dir uno_fat_dir;
+uno_fat_dir *uno_fat_opendir(int vol, const char *path);   /* "" = the root    */
+int          uno_fat_readdir(uno_fat_dir *d, uno_fat_dirent *out);  /* 1 = entry */
+void         uno_fat_closedir(uno_fat_dir *d);
+
 /* Boot-time storage self-test (inert unless armed): on any writable FAT volume
  * holding "WRTEST.REQ", read it, write "WRTEST.OK" containing that text plus a
  * native-FAT-rw tag, then delete the request.  Proves read+write+delete over
