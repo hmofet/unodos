@@ -39,6 +39,7 @@
 #include "../unosched/uno_task.h"
 #include "uno_uuiapp.h"
 #include "uno_modfail.h"
+#include "../unorx/uno_rx.h"
 #include "pc64_tasks.h"
 #include "pc64_native.h"
 #include <string.h>
@@ -882,6 +883,109 @@ heap:
             CHECK("S-FH-08", ok);
         } }
 }
+
+/* ===================================================================== RX
+ * S-RX: the system regex engine through its kernel exports (unorx). The
+ * engine's own tests run on the host in the gate (unocode/tools/test.sh);
+ * this is the exported surface a module calls. */
+static void test_rx(void)
+{
+    char err[96];
+    int caps[2 * UNO_RX_CAPS];
+    uno_rx *rx = uno_rx_compile("(\\w+)@(\\w+)", 0, err, sizeof err);
+    if (!rx) { BAD("S-RX-01", "compile failed: %s", err); }
+    else {
+        int r = uno_rx_exec(rx, "mail: ann@example now", 21, 0, 1, caps);
+        if (r != 1 || caps[0] != 6 || caps[1] != 17 || caps[4] != 10) BAD("S-RX-01", "r=%d caps %d..%d", r, caps[0], caps[1]);
+        else if (uno_rx_exec(rx, "nothing here", 12, 0, 1, caps) != 0) BAD("S-RX-01", "a non-match matched");
+        else OK("S-RX-01");
+        uno_rx_free(rx);
+    }
+    /* S-RX-02: an undecidable search is reported, never "no match" */
+    rx = uno_rx_compile("(a+)+b", 0, err, sizeof err);
+    {   const char *s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        CHECK("S-RX-02", rx && uno_rx_exec(rx, s, 40, 0, 1, caps) == UNO_RX_GAVEUP); }
+    if (rx) uno_rx_free(rx);
+    /* S-RX-03: a bad pattern is refused with a reason */
+    err[0] = 0;
+    rx = uno_rx_compile("(unclosed", 0, err, sizeof err);
+    CHECK("S-RX-03", rx == 0 && err[0] != 0);
+    if (rx) uno_rx_free(rx);
+}
+
+/* ===================================================================== MAM
+ * S-MAM: Mammoth on UnoDOS. MAMTEST.UNO runs Mammoth's own engine checks (the
+ * 667 core and 1499 tools checks its desktop builds run) on this machine,
+ * through UnoDOS's file handles, tasks, regex service and C++ runtime. Present
+ * only when the image was built with MAMMOTH_SRC. */
+static int mam_count(const char *s, const char *key, int *pass, int *fail)
+{
+    const char *p = strstr(s, key);
+    *pass = *fail = -1;
+    if (!p) return 0;
+    p += strlen(key);
+    *pass = 0; while (*p >= '0' && *p <= '9') *pass = *pass * 10 + (*p++ - '0');
+    if (strncmp(p, " passed, ", 9)) return 0;
+    p += 9;
+    *fail = 0; while (*p >= '0' && *p <= '9') *fail = *fail * 10 + (*p++ - '0');
+    return 1;
+}
+
+static void test_mammoth(void)
+{
+    static unoui_window w;
+    const UnoUuiApp *m = 0;
+    UnoUuiEntry e;
+    uno_modfailure f;
+    int p, fl;
+    if (!uno_mod_present("MAMMOTH.UNO") || !uno_mod_present("MAMTEST.UNO")) {
+        SKIP("S-MAM-01", "no MAMMOTH.UNO (an image built without MAMMOTH_SRC)");
+        SKIP("S-MAM-02", "no MAMTEST.UNO");
+        SKIP("S-MAM-03", "no MAMTEST.UNO");
+        return;
+    }
+    /* S-MAM-01: the editor module loads and hands back its interface */
+    e = uno_mod_load_uui("MAMMOTH.UNO");
+    if (e) m = e(0);
+    CHECK("S-MAM-01", m && m->abi == UNO_UUIAPP_ABI && m->build && uno_mod_owner(m) >= 0);
+    /* S-MAM-02/03: the engine checks, run here */
+    m = 0;
+    e = uno_mod_load_uui("MAMTEST.UNO");
+    if (e) m = e(0);
+    if (!m) { BAD("S-MAM-02", "MAMTEST.UNO did not load"); SKIP("S-MAM-03", "no module"); return; }
+    while (uno_mod_failure_take(&f)) { }
+    memset(&w, 0, sizeof w);
+    {   uno_modguard g;
+        if (UNO_MODGUARD_TRY(g)) {
+            m->build(&w);
+            uno_modguard_pop(&g);
+        } else {
+            uno_mod_failure_take(&f);
+            BAD("S-MAM-02", "the test module failed: %s", f.why);
+            SKIP("S-MAM-03", "the test module failed");
+            return;
+        } }
+    /* the checks run on a task: drive the scheduler (feeding the watchdog)
+     * until the module says "done", for at most ten minutes */
+    {   unsigned long long t0 = uno_time_us();
+        while (w.nw > 2 && w.w[2].text && strcmp(w.w[2].text, "done") != 0) {
+            uno_sched_run(20000);
+            uno_dbg_heartbeat();
+            if (uno_mod_failure_take(&f)) {
+                BAD("S-MAM-02", "the test module failed: %s", f.why);
+                SKIP("S-MAM-03", "the test module failed");
+                return;
+            }
+            if (uno_time_us() - t0 > 600000000ull) break;
+        } }
+    {   const char *c = w.nw > 0 && w.w[0].text ? w.w[0].text : "";
+        const char *t = w.nw > 1 && w.w[1].text ? w.w[1].text : "";
+        if (!mam_count(c, "core: ", &p, &fl) || fl != 0 || p < 600) BAD("S-MAM-02", "%s", c);
+        else OK("S-MAM-02");
+        if (!mam_count(t, "tools: ", &p, &fl) || fl != 0 || p < 1400) BAD("S-MAM-03", "%s", t);
+        else OK("S-MAM-03"); }
+}
+
 
 /* ====================================================================== JS */
 static void test_js(void)
@@ -1819,6 +1923,8 @@ SP_SUITE(sp_music,    test_music(*(int *)ctx))
 SP_SUITE(sp_studio,   test_studio(*(int *)ctx))
 SP_SUITE(sp_cxx,      test_cxx())
 SP_SUITE(sp_handles,  test_handles())
+SP_SUITE(sp_rx,       test_rx())
+SP_SUITE(sp_mammoth,  test_mammoth())
 SP_SUITE(sp_wifistore,test_wifistore())
 SP_SUITE(sp_net,      test_net())
 SP_SUITE(sp_netlive,  test_netlive())
@@ -1848,6 +1954,8 @@ static void sp_register(void)
     unoauto_test_register("apps",        "spec:music",       sp_music);
     unoauto_test_register("apps",        "spec:studio",      sp_studio);
     unoauto_test_register("apps",        "spec:cxx",         sp_cxx);
+    unoauto_test_register("system",      "spec:rx",          sp_rx);
+    unoauto_test_register("apps",        "spec:mammoth",     sp_mammoth);
     unoauto_test_register("network",     "spec:net",         sp_net);
     unoauto_test_register("network",     "spec:netlive",     sp_netlive);
     unoauto_test_register("interactive", "spec:interactive", sp_inter);

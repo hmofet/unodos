@@ -69,11 +69,12 @@ def build_disk():
 def run():
     sh(["cp", OVMF_VARS, VARS])
     q = subprocess.Popen([
-        # UNO_SPEC_MEM (MiB) raises the guest's RAM: at the default 256 the
-        # firmware leaves too little free for the heap to grow, so S-FH-08
-        # SKIPs; `UNO_SPEC_MEM=2048` exercises that path.
+        # 1 GiB of guest RAM (UNO_SPEC_MEM, MiB, overrides). It was 256, which
+        # left the firmware 41 MiB free: too little for the heap to grow past
+        # its fixed 32 MB (S-FH-08 skipped) and for Mammoth's own engine checks
+        # (S-MAM) to run at all. A real target has gigabytes.
         "qemu-system-x86_64", "-machine", "q35",
-        "-m", os.environ.get("UNO_SPEC_MEM", "256"), "-cpu", "max",
+        "-m", os.environ.get("UNO_SPEC_MEM", "1024"), "-cpu", "max",
         "-drive", "if=pflash,format=raw,readonly=on,file=" + OVMF_CODE,
         "-drive", "if=pflash,format=raw,file=" + VARS,
         "-drive", "format=raw,file=" + DISK,

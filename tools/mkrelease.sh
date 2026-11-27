@@ -72,6 +72,15 @@ if [ -d pc64/build/esp ]; then
         exit 1
     fi
     echo "[fw] gate passed: no firmware blobs staged in pc64/build/esp"
+    # Mammoth is a separate, private project (pc64/MAMMOTH.md): an image built
+    # with MAMMOTH_SRC must not be published by accident.
+    if [ -z "${MKRELEASE_ALLOW_MAMMOTH:-}" ] && \
+       find pc64/build/esp -iname 'MAMMOTH.UNO' -o -iname 'MAMTEST.UNO' | grep -q .; then
+        echo "REFUSING TO STAGE: pc64/build/esp has MAMMOTH.UNO (built with" >&2
+        echo "MAMMOTH_SRC). Rebuild without it, or set MKRELEASE_ALLOW_MAMMOTH=1" >&2
+        echo "if its owner has decided it ships." >&2
+        exit 1
+    fi
 else
     echo "[fw] warning: pc64/build/esp not present, gate not exercised" >&2
 fi
