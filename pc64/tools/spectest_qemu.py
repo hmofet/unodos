@@ -15,6 +15,34 @@ FAT  = "/tmp/spectest_fat.img"
 OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 VARS = "/tmp/spectest_vars.fd"
+# Two more disks when their tools are installed: an empty exFAT volume the
+# exFAT checks write to (and fsck.exfat grades afterwards), and an NTFS volume
+# with one known file put there by ntfscp (no mount, no root needed). S-FH-10
+# and S-FH-11 SKIP without them.
+EXFAT_IMG = "/tmp/spectest_exfat.img"
+NTFS_IMG = "/tmp/spectest_ntfs.img"
+NTFS_TEXT = b"written by ntfs-3g for UnoDOS to read\r\n"
+
+
+def have(tool):
+    return subprocess.run(["sh", "-c", "command -v " + tool], stdout=subprocess.DEVNULL).returncode == 0
+
+
+def build_extra_disks():
+    made = []
+    if have("mkfs.exfat"):
+        with open(EXFAT_IMG, "wb") as f: f.truncate(96 * MIB)
+        if sh(["mkfs.exfat", "-L", "SPECX", EXFAT_IMG], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            made.append(EXFAT_IMG)
+    if have("mkntfs") and have("ntfscp"):
+        with open(NTFS_IMG, "wb") as f: f.truncate(96 * MIB)
+        src = NTFS_IMG + ".src"
+        with open(src, "wb") as f: f.write(NTFS_TEXT)
+        ok = sh(["mkntfs", "-F", "-Q", "-q", "-L", "SPECN", NTFS_IMG], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        ok = ok and sh(["ntfscp", "-f", NTFS_IMG, src, "NTFSTEST.TXT"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        os.remove(src)
+        if ok: made.append(NTFS_IMG)
+    return made
 SECTOR, MIB = 512, 1 << 20
 
 def sh(a, **k): return subprocess.run(a, **k)
@@ -78,6 +106,7 @@ def run():
         "-drive", "if=pflash,format=raw,readonly=on,file=" + OVMF_CODE,
         "-drive", "if=pflash,format=raw,file=" + VARS,
         "-drive", "format=raw,file=" + DISK,
+    ] + sum([["-drive", "format=raw,file=" + x] for x in EXTRA], []) + [
         # SLIRP e1000 so the NETWORK live checks (S-NET-30 / S-AI-01/02) run
         # for real: DHCP against SLIRP, TCP/DNS via the host resolver, TLS out
         # to the provider. Needs the build host online; without it those
@@ -107,8 +136,13 @@ def read_back():
                 return got.stdout
     return None
 
+EXTRA = []
+
+
 def main():
+    global EXTRA
     build_disk()
+    EXTRA = build_extra_disks()
     if not run():
         # Salvage the evidence: SPECTEST.TXT flushes progressively (every few
         # emit lines), so even a stalled guest leaves the trail that NAMES the
@@ -135,6 +169,14 @@ def main():
         fails = len(re.findall(r'(?m)^\S+\s+FAIL\b', txt))
     else:
         fails = int(m.group(2))
+    if EXFAT_IMG in EXTRA and have("fsck.exfat"):
+        r = sh(["fsck.exfat", "-n", EXFAT_IMG], capture_output=True, text=True)
+        if r.returncode:
+            print(r.stdout[-600:])
+            print("S-FH-12 FAIL  fsck.exfat finds the exFAT volume the guest wrote damaged")
+            fails += 1
+        else:
+            print("S-FH-12 PASS  fsck.exfat finds the exFAT volume the guest wrote clean")
     if fails > 0:
         print(">> %d contract(s) FAILED" % fails); return 1
     print(">> SPECTEST clean"); return 0

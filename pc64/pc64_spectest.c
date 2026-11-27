@@ -986,6 +986,56 @@ static void test_mammoth(void)
         else OK("S-MAM-03"); }
 }
 
+/* S-FH-10/11: exFAT and NTFS on the booted machine (tools/spectest_qemu.py
+ * attaches one disk of each when mkfs.exfat / mkntfs are installed). The
+ * drivers' own contracts are proved on the host against real images
+ * (tools/exfat_host_test.sh, tools/ntfs_host_test.sh). */
+static void test_altfs(void)
+{
+    int nv = uno_fs_volumes(), v, xv = -1, nt = -1;
+    static unsigned char a[300000], b[300000];
+    long i;
+    for (v = 1; v < nv; v++) {
+        if (uno_fs_kind(v) == 3 && xv < 0) xv = v;
+        if (uno_fs_kind(v) == 4 && nt < 0) nt = v;
+    }
+    for (i = 0; i < (long)sizeof a; i++) a[i] = (unsigned char)(i * 7 + 3);
+    if (xv < 0) SKIP("S-FH-10", "no exFAT volume (UNO_EXFAT=0, or no exFAT disk attached)");
+    else {
+        uno_file *f = uno_fs_open(xv, "\\A long exFAT name.bin", UNO_O_RDWR | UNO_O_CREATE);
+        uno_file *r, *g;
+        uno_dir *d; uno_dirent e;
+        int ok = f && uno_fs_pwrite(f, 0, a, 100000) == 100000 && uno_fs_pwrite(f, 100000, a + 100000, 200000) == 200000;
+        if (f) uno_fs_close(f);
+        r = uno_fs_open(xv, "\\a long EXFAT name.BIN", UNO_O_READ);
+        ok = ok && r && uno_fs_fsize(r) == 300000 && uno_fs_pread(r, 0, b, 300000) == 300000 && !memcmp(a, b, 300000);
+        g = uno_fs_open(xv, "\\new copy.tmp", UNO_O_RDWR | UNO_O_CREATE | UNO_O_TEMP);
+        ok = ok && g && uno_fs_pwrite(g, 0, "replaced", 8) == 8 && uno_fs_fsync(g);
+        ok = ok && uno_fs_replace(xv, "\\new copy.tmp", "\\A long exFAT name.bin");
+        if (g) uno_fs_close(g);
+        ok = ok && uno_fs_pread(r, 299990, b, 10) == 10 && !memcmp(a + 299990, b, 10);   /* old bytes */
+        if (r) uno_fs_close(r);
+        ok = ok && uno_fs_size(xv, "A long exFAT name.bin") == 8;
+        ok = ok && uno_fs_mkdir(xv, "Made on UnoDOS") && uno_fs_isdir(xv, "Made on UnoDOS");
+        {   int seen = 0;
+            d = uno_fs_opendir(xv, "");
+            while (d && uno_fs_readdir(d, &e)) if (!strcmp(e.name, "A long exFAT name.bin") && e.size == 8) seen = 1;
+            if (d) uno_fs_closedir(d);
+            ok = ok && seen; }
+        CHECK("S-FH-10", ok);
+    }
+    if (nt < 0) SKIP("S-FH-11", "no NTFS volume attached");
+    else {
+        uno_file *f = uno_fs_open(nt, "\\ntfstest.txt", UNO_O_READ);
+        static const char want[] = "written by ntfs-3g for UnoDOS to read\r\n";
+        int ok = f && uno_fs_fsize(f) == (long long)(sizeof want - 1) &&
+                 uno_fs_pread(f, 0, b, 100) == (long)(sizeof want - 1) && !memcmp(b, want, sizeof want - 1);
+        if (f) uno_fs_close(f);
+        ok = ok && !uno_fs_writable(nt) && !uno_fs_open(nt, "\\NTFSTEST.TXT", UNO_O_RDWR);
+        ok = ok && uno_fs_size(nt, "NTFSTEST.TXT") == (long)(sizeof want - 1);
+        CHECK("S-FH-11", ok);
+    }
+}
 
 /* ====================================================================== JS */
 static void test_js(void)
@@ -1923,6 +1973,7 @@ SP_SUITE(sp_music,    test_music(*(int *)ctx))
 SP_SUITE(sp_studio,   test_studio(*(int *)ctx))
 SP_SUITE(sp_cxx,      test_cxx())
 SP_SUITE(sp_handles,  test_handles())
+SP_SUITE(sp_altfs,    test_altfs())
 SP_SUITE(sp_rx,       test_rx())
 SP_SUITE(sp_mammoth,  test_mammoth())
 SP_SUITE(sp_wifistore,test_wifistore())
@@ -1939,6 +1990,7 @@ static void sp_register(void)
     unoauto_test_register("storage",     "spec:fat",         sp_fat);
     unoauto_test_register("storage",     "spec:wifistore",   sp_wifistore);
     unoauto_test_register("storage",     "spec:handles",     sp_handles);
+    unoauto_test_register("storage",     "spec:altfs",       sp_altfs);
     unoauto_test_register("system",      "spec:libc",        sp_libc);
     unoauto_test_register("system",      "spec:font",        sp_font);
     unoauto_test_register("system",      "spec:js",          sp_js);

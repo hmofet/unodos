@@ -117,6 +117,10 @@ hosttest sh tools/binds_test.sh
 # SPECTEST's S-TSK checks then cover what only the booted machine can show.
 step "FAT file handles against real FAT32 images (fsck.vfat + mtools)"
 hosttest sh tools/fat_host_test.sh
+step "exFAT read/write against real images (fsck.exfat + an independent driver)"
+hosttest sh tools/exfat_host_test.sh
+step "NTFS read against a real image (mkntfs + ntfs-3g)"
+hosttest sh tools/ntfs_host_test.sh
 
 step "unosched host oracle (task tier, three calling conventions)"
 hosttest sh -c 'cd .. && UNO_TASK_REQUIRE=mingw sh unosched/build.sh'
