@@ -136,6 +136,8 @@ static void uno_pc64_code_sync(const void *p, unsigned long n) { (void)p; (void)
  * single-precision math.h it was written against; these are for modules. */
 double strtod(const char *, char **);
 char  *strerror(int);
+unsigned long long uno_mem_free_bytes(void);
+unsigned long long uno_mem_largest_free(void);
 int    rand_s(unsigned int *);
 unsigned long long uno_time_us(void);
 unsigned long long uno_time_wall_us(void);
@@ -467,6 +469,15 @@ static const struct { const char *name; void *addr; } kExports[] = {
     KX(log10), KX(log2), KX(pow), KX(sin), KX(cos), KX(tan), KX(atan),
     KX(atan2), KX(asin), KX(acos), KX(trunc), KX(round), KX(hypot),
     KX(modf), KX(ldexp), KX(frexp),
+    /* ---- files by handle (pc64_fs.h, 2026-11-27): open once, then 64-bit
+     * positional reads and writes, size, truncate, and a replace that works
+     * while the old file is open. Plus a directory iterator with long names,
+     * and how much heap is free, so a module can size its budgets. */
+    KX(uno_fs_open), KX(uno_fs_close), KX(uno_fs_fsize),
+    KX(uno_fs_pread), KX(uno_fs_pwrite), KX(uno_fs_ftruncate), KX(uno_fs_fsync),
+    KX(uno_fs_replace), KX(uno_fs_remove), KX(uno_fs_free_bytes),
+    KX(uno_fs_opendir), KX(uno_fs_readdir), KX(uno_fs_closedir),
+    KX(uno_mem_free_bytes), KX(uno_mem_largest_free),
 };
 #define NEXPORT ((int)(sizeof kExports / sizeof kExports[0]))
 
@@ -1255,6 +1266,7 @@ void uno_mod_unload_user(void)
      * reuses the same pages) must not be resumed into it.  By entry address,
      * so it needs no cooperation from the module being dropped. */
     uno_task_kill_range(gUserBase, gUserBase + (gUserNp << 12));
+    uno_fs_close_range(gUserBase, gUserBase + (gUserNp << 12));   /* its files */
     mod_reg_drop(gUserBase);                     /* its addresses are nobody's */
     if (!(gUserSlot && gUserBase == gUserSlot))   /* slot loads stay resident */
         mod_free(gUserBase, gUserNp);

@@ -4347,6 +4347,7 @@ static void shell_mod_failures(void)
         int a, hit = 0;
         unsigned bridge;
         uno_task_kill_range(lo, hi);
+        uno_fs_close_range(lo, hi);    /* its open files: flushed, then closed */
         fb_reset_clip();               /* a draw callback may have died mid-clip */
         for (a = 0; a < NAPPS; a++) {
             const unsigned char *p = (const unsigned char *)g_app[a].iface;
