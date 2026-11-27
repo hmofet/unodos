@@ -67,6 +67,7 @@ void pc64_clock_tick(void);
 #include "installer.h"       /* install to a local disk (the Install app) */
 #include "blkdev.h"          /* native block layer (System readout) */
 #include "fat.h"             /* native FAT mounts (System readout) */
+#include "pc64_tasks.h"      /* the two places this loop gives tasks time */
 #include <string.h>
 
 /* ---- themes (dropdown + live re-skin) ---------------------------------- */
@@ -7174,6 +7175,13 @@ int main(void)
                                         /* unostream: live demo-video streaming
                                            (armed by the URC `stream` verb; a
                                            no-op while idle)                   */
+        pc64_tasks_tick();              /* tasks (../unosched/uno_task.h): a
+                                           floor of processor time every frame,
+                                           so background work slows down under
+                                           a busy desktop but never stops. The
+                                           idle wait at the bottom of this loop
+                                           gives them the rest. Free when no
+                                           task exists.                        */
         /* pc64_stress_tick() REMOVED 2026-07-21 (user request): the continuous
          * fuzz driver ran even when unticked / looped forever. Disconnected here
          * AND hard-disabled in pc64_stress.c so no DEBUG.CFG value can revive
@@ -7356,7 +7364,7 @@ int main(void)
                 drag_cyc_note(drag_cyc_now() - t0);
                 g_dirty = 0;
             } else {
-                uno_pc64_delay_ms(16);
+                pc64_tasks_idle_ms(16);
             }
         } else {
             if (was_dragging) {                  /* drag ended: full repaint to
@@ -7418,12 +7426,12 @@ int main(void)
                 uno_pc64_present_cursor();
                 uno_dbg_frame_present_cyc(uno_native_rdtsc() - t1);
                 uno_dbg_frame_idle(0);
-            } else { uno_pc64_delay_ms(16); uno_dbg_frame_idle(1); }
+            } else { pc64_tasks_idle_ms(16); uno_dbg_frame_idle(1); }
 #else
             if (g_dirty) { unoui_render_ui(&UI); ghost_draw();
                            uno_pc64_present(); g_dirty = 0; }
             else if (cursor_only) uno_pc64_present_cursor();  /* cursor moved: recomposite only */
-            else uno_pc64_delay_ms(16);
+            else pc64_tasks_idle_ms(16);    /* idle: sleep, or run tasks instead */
 #endif
         }
         was_dragging = dragging;
