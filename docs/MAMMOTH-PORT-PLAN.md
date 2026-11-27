@@ -27,7 +27,7 @@ could not resolve. The gaps fall into eleven groups. The recommendation:
 | 4.8 | Regular expressions | **UnoDOS**: promote UnoCode's engine to a shared service | new: unorx (from `uc_rx.c`) | 300 to 400 |
 | 4.9 | Heap (32 MB static arena) | **UnoDOS**, small first step | pc64_libc | 150 lines |
 | 4.10 | Recoverable module failure (`abort` hangs the machine) | **UnoDOS** | module loader + debug harness | 200 lines |
-| 4.11 | Shell services: file dialog, clipboard, key modifiers | **UnoDOS** | toolkits | 500 lines |
+| 4.11 | Shell services: file dialog, clipboard | **UnoDOS** | toolkits | 450 lines |
 
 What stays in Mammoth is small and is what a port should be: a
 `platform_unodos.cpp` (about 200 lines over 4.1), a UnoDOS front end over the
@@ -505,8 +505,8 @@ a module, and one missed path is a jump through a stale frame.
 
 ### 4.11 Shell services
 
-Three small things every document app needs and each currently builds for
-itself:
+Two small things every document app needs and each currently builds for
+itself, and one the first draft wrongly listed:
 
 - **A file dialog.** The Office suite and UnoCode each have their own open
   and save pickers. A shared one (volume list, long names from 4.2, a filter,
@@ -516,11 +516,12 @@ itself:
   `usc_ui_clipboard_get/set`, which belong to the scripting surface and its
   capability tiers. Apps need a plain pair, with a length (the current pair
   is NUL-terminated text).
-- **Modifier state in the key hook.** `UnoUuiApp.key(uni, scan, ctrl)` does
-  not carry Shift or Alt; UnoCode recovers Shift from letter case and notes
-  that it cannot for other keys. An editor needs Ctrl+Shift+arrow. An
-  `abi` 2 hook with a full modifier mask, with `abi` 1 modules served as they
-  are now.
+- **Modifier state in the key hook: already solved.** (Corrected 2026-11-27
+  while building step 1; the first draft of this plan listed it as a gap.)
+  `UnoUuiApp.key(uni, scan, ctrl)` does not carry Shift or Alt, but the kernel
+  exports `pc64_shell_key_mods()`, which a hook calls to read the full
+  `UI_MOD_*` mask of the key it is handling. UnoOffice uses it. Nothing to
+  build.
 
 ### 4.12 Not proposed
 
@@ -555,6 +556,29 @@ Decided (arin, 2026-11-27): **one session, in order.** No parallel lanes.
 
 1. **Tasks** (4.4): the unosched task tier, checkpoints in the slow kernel
    loops, the host oracle.
+   **BUILT 2026-11-27, branch `unosched-tasks`, not yet landed.** What it is
+   and how it is checked: `unosched/README.md` and `S-TSK` in `pc64/SPEC.md`
+   on that branch. Where it differs from the sketch in 4.4:
+   - **One kernel loop yields, not several: the FAT read.** A checkpoint in
+     the whole-file write would pause with the allocation table half updated,
+     so the write path waits for step 3's handle-based write, which can be
+     designed around it. The net stack needed none: its calls already return
+     at once, and a task simply yields between polls.
+   - **A paused read fails if anything on the volume changed meanwhile**
+     (`S-TSK-09`). Blunt on purpose; step 3's handles make it per-file. Until
+     then a task that reads while something else writes must retry.
+   - **The shell's idle wait runs tasks** (`pc64_tasks_idle_ms`), in addition
+     to a 2 ms floor per frame. Driver delays do not: a task inside a
+     driver's delay could re-enter the driver.
+   - **Modal loops pause tasks.** They run their own loop and call neither
+     hook. Adopting `pc64_tasks_idle_ms` in a modal loop is a one-line change
+     per loop, left for when something needs it.
+   - **No `uno_task_host` init.** The port's four functions are resolved at
+     link time, so a task spawned before the first frame works.
+   - **Conditions were added** (`uno_cond_*`), which 4.5's thread shim needs.
+   - Step 2 should know: quickjs measures stack depth from a remembered base
+     (`quickjs.c`, `__builtin_frame_address`), so it would misjudge its depth
+     if ever run inside a task. Nothing does that today.
 2. **C++ runtime** (4.5), with the libc additions (4.6) and the module
    failure path (4.10). Ends with the C++ sample module passing in `gate.sh`.
 3. **File handles** (4.1) and long-name reading (4.2), with the heap's first
