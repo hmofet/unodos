@@ -37,6 +37,8 @@
 #include "spec_media.h"
 #include "unoauto.h"
 #include "../unosched/uno_task.h"
+#include "uno_uuiapp.h"
+#include "uno_modfail.h"
 #include "pc64_tasks.h"
 #include "pc64_native.h"
 #include <string.h>
@@ -553,6 +555,188 @@ static void test_tasks(void)
         }
     }
     CHECK("S-TSK-10", uno_task_count() == 0);
+}
+
+
+/* the C library additions S-CXX-09 checks (declared in pc64_modload.c too) */
+double strtod(const char *, char **);
+char  *strerror(int);
+unsigned short towlower(unsigned short), towupper(unsigned short);
+int    iswalpha(unsigned short);
+double floor(double), sqrt(double), fmod(double, double);
+unsigned long long uno_time_us(void), uno_time_wall_us(void);
+void   uno_pc64_delay_ms(int ms);
+/* ===================================================================== CXX
+ * S-CXX: C++ modules (../unocxx/README.md), the module failure path
+ * (uno_modfail.h), and the C library they brought (pc64_libc.c). The sample
+ * module APPS\CXXDEMO.UNO runs its own checks when its window is built; this
+ * builds a scratch window, reads the verdict off its labels, then makes the
+ * module fail four ways and checks that each failure lands where the contract
+ * says, named correctly, with the machine still running. */
+static int cxx_take(uno_modfailure *f)
+{
+    int n = 0;
+    uno_modfailure t;
+    while (uno_mod_failure_take(&t)) { if (!n) *f = t; n++; }
+    return n;
+}
+
+static int cxx_fail_key(const UnoUuiApp *m, int key, uno_modfailure *f)
+{
+    uno_modguard g;
+    if (UNO_MODGUARD_TRY(g)) {
+        m->key(key, 0, 0);
+        uno_modguard_pop(&g);
+        return 0;                              /* it returned: no failure     */
+    }
+    return cxx_take(f);
+}
+
+static void test_cxx(void)
+{
+    static unoui_window w;                     /* 64 widgets: not on the stack */
+    const UnoUuiApp *m = 0;
+    UnoUuiEntry e;
+    uno_modfailure f;
+    int i;
+
+    /* S-CXX-09 first: it needs no module. The C library additions. */
+    {   char b[96];
+        int ok = 1;
+        snprintf(b, sizeof b, "%.2f|%g|%e|%g|%5.1f|%-6.0f|", 3.14159, 0.0001,
+                 12345.678, 1e20, -2.25, 7.5);
+        if (strcmp(b, "3.14|0.0001|1.234568e+04|1e+20| -2.2|8     |") != 0 &&
+            strcmp(b, "3.14|0.0001|1.234568e+04|1e+20| -2.3|8     |") != 0) {
+            BAD("S-CXX-09", "printf floats gave '%s'", b); ok = 0;
+        } else if (towlower(0xC4) != 0xE4 || towupper(0x436) != 0x416 ||
+                   towlower('A') != 'a' || !iswalpha(0x3B1) || iswalpha('!')) {
+            BAD("S-CXX-09", "wide-character case/class"); ok = 0;
+        } else if (strtod("-1.5e2", 0) != -150.0 || floor(-1.5) != -2.0 ||
+                   sqrt(16.0) != 4.0 || fmod(7.0, 3.0) != 1.0) {
+            BAD("S-CXX-09", "strtod / double math"); ok = 0;
+        } else if (strcmp(strerror(2), "No such file or directory") != 0) {
+            BAD("S-CXX-09", "strerror"); ok = 0;
+        }
+        if (ok) OK("S-CXX-09");
+    }
+    /* S-CXX-10: the two clocks. Monotonic never goes back; the wall clock is
+     * after 2020 when the RTC is alive, and advances with the monotonic one. */
+    {   unsigned long long m0 = uno_time_us(), w0 = uno_time_wall_us(), m1, w1;
+        uno_pc64_delay_ms(3);
+        m1 = uno_time_us(); w1 = uno_time_wall_us();
+        if (!m0) SKIP("S-CXX-10", "TSC not calibrated");
+        else if (m1 < m0 + 2000) BAD("S-CXX-10", "monotonic advanced %llu us over 3 ms", m1 - m0);
+        else if (!w0) SKIP("S-CXX-10", "no RTC");
+        else if (w0 < 1577836800000000ull) BAD("S-CXX-10", "wall clock reads before 2020");
+        else if (w1 < w0 + 2000 || w1 - w0 > 1000000ull) BAD("S-CXX-10", "wall clock moved %llu us over 3 ms", w1 - w0);
+        else OK("S-CXX-10");
+    }
+
+    if (!uno_mod_present("CXXDEMO.UNO")) {
+        for (i = 1; i <= 8; i++) {
+            char id[12]; snprintf(id, sizeof id, "S-CXX-%02d", i);
+            SKIP(id, "no APPS\\CXXDEMO.UNO (a UNO_CXX=0 build)");
+        }
+        return;
+    }
+    cxx_take(&f);                              /* nothing stale in the queue  */
+
+    /* S-CXX-01: the module loads, its static constructors run, and its entry
+     * hands back a unoui-class interface. The registry knows its range. */
+    e = uno_mod_load_uui("CXXDEMO.UNO");
+    if (e) m = e(0);
+    if (!m) { BAD("S-CXX-01", "CXXDEMO.UNO did not load");
+              for (i = 2; i <= 8; i++) { char id[12]; snprintf(id, sizeof id, "S-CXX-%02d", i);
+                                         SKIP(id, "module did not load"); }
+              return; }
+    if (m->abi != UNO_UUIAPP_ABI || !m->build || !m->key) BAD("S-CXX-01", "bad interface");
+    else if (uno_mod_owner(m) < 0) BAD("S-CXX-01", "the loader did not register the module's range");
+    else OK("S-CXX-01");
+
+    /* S-CXX-02: every runtime check in the module passes. The window's first
+     * label is "C++ runtime: N of M checks passed"; a failing check is a label
+     * starting "  FAIL". */
+    memset(&w, 0, sizeof w);
+    {   uno_modguard g;
+        if (UNO_MODGUARD_TRY(g)) {
+            int pass = -1, total = -2;
+            const char *s;
+            m->build(&w);
+            uno_modguard_pop(&g);
+            s = w.nw > 0 && w.w[0].text ? w.w[0].text : "";
+            if (strncmp(s, "C++ runtime: ", 13) == 0) {
+                const char *p = s + 13;
+                pass = 0; while (*p >= '0' && *p <= '9') pass = pass * 10 + (*p++ - '0');
+                if (strncmp(p, " of ", 4) == 0) { p += 4; total = 0;
+                    while (*p >= '0' && *p <= '9') total = total * 10 + (*p++ - '0'); }
+            }
+            if (pass != total || total < 15) {
+                const char *bad = "";
+                for (i = 1; i < w.nw; i++)
+                    if (w.w[i].text && strncmp(w.w[i].text, "  FAIL", 6) == 0) { bad = w.w[i].text; break; }
+                BAD("S-CXX-02", "'%s' first failure:%s", s, bad);
+            } else OK("S-CXX-02");
+        } else {
+            cxx_take(&f);
+            BAD("S-CXX-02", "the module failed while building: %s", f.why);
+        }
+    }
+
+    /* S-CXX-03: a library error on the main flow (vector::at past the end)
+     * fails the MODULE: control comes back to the caller's guard, the failure
+     * names the module and the error, and nothing else is disturbed. */
+    {   int n = cxx_fail_key(m, 'f', &f);
+        if (!n) BAD("S-CXX-03", "vector::at(100) on 3 elements returned");
+        else if (strcmp(f.file, "CXXDEMO.UNO") != 0) BAD("S-CXX-03", "blamed '%s'", f.file);
+        else if (!strstr(f.why, "out_of_range")) BAD("S-CXX-03", "reason '%s'", f.why);
+        else if (f.in_task) BAD("S-CXX-03", "reported as a task failure");
+        else if (!uno_mod_failed(m)) BAD("S-CXX-03", "the registry does not mark it failed");
+        else OK("S-CXX-03");
+    }
+    /* S-CXX-04: out of memory is a module failure, not a null pointer */
+    {   int n = cxx_fail_key(m, 'n', &f);
+        if (!n) BAD("S-CXX-04", "new char[1 TB] returned");
+        else if (!strstr(f.why, "out of memory")) BAD("S-CXX-04", "reason '%s'", f.why);
+        else OK("S-CXX-04");
+    }
+    /* S-CXX-05: a real throw (an empty std::function) reaches the unwinder
+     * stub, which names the exception's type. This also pins the
+     * __cxa_exception layout unocxx reads the type from. */
+    {   int n = cxx_fail_key(m, 'x', &f);
+        if (!n) BAD("S-CXX-05", "calling an empty std::function returned");
+        else if (!strstr(f.why, "bad_function_call")) BAD("S-CXX-05", "reason '%s'", f.why);
+        else OK("S-CXX-05");
+    }
+    /* S-CXX-06: a failure inside a task ends that task, not the main flow:
+     * the key hook returns, the thread's task is gone after the scheduler
+     * runs, and the failure is queued marked in_task for the shell. */
+    {   int before = uno_task_count(), n, ret;
+        uno_modguard g;
+        ret = -1;
+        if (UNO_MODGUARD_TRY(g)) { ret = m->key('t', 0, 0); uno_modguard_pop(&g); }
+        tk_drain();
+        n = cxx_take(&f);
+        if (ret != 1) BAD("S-CXX-06", "the key hook did not return (ret %d)", ret);
+        else if (!n) BAD("S-CXX-06", "no failure was queued");
+        else if (!f.in_task) BAD("S-CXX-06", "not marked as a task failure");
+        else if (!strstr(f.why, "abort")) BAD("S-CXX-06", "reason '%s'", f.why);
+        else if (uno_task_count() != before) BAD("S-CXX-06", "%d tasks left, %d before", uno_task_count(), before);
+        else OK("S-CXX-06");
+    }
+    /* S-CXX-07: the culprit is read off the CALLER's address. Kernel code is
+     * nobody's module, so the kernel's own abort() stays a panic. */
+    {   int mk = uno_mod_owner((const void *)&test_cxx);
+        int mm = uno_mod_owner((const void *)m);
+        CHECK("S-CXX-07", mk < 0 && mm >= 0);
+    }
+    /* S-CXX-08: after four failures the module's code is still mapped and the
+     * same image still answers: a guarded call that does NOT fail returns
+     * normally (the guard stack is balanced after every failure). */
+    {   uno_modguard g;
+        int r = -1;
+        if (UNO_MODGUARD_TRY(g)) { r = m->key('?', 0, 0); uno_modguard_pop(&g); }
+        CHECK("S-CXX-08", r == 0 && cxx_take(&f) == 0);
+    }
 }
 
 /* ====================================================================== JS */
@@ -1489,6 +1673,7 @@ SP_SUITE(sp_unomedia, test_unomedia())
 SP_SUITE(sp_editor,   test_editor(*(int *)ctx))
 SP_SUITE(sp_music,    test_music(*(int *)ctx))
 SP_SUITE(sp_studio,   test_studio(*(int *)ctx))
+SP_SUITE(sp_cxx,      test_cxx())
 SP_SUITE(sp_wifistore,test_wifistore())
 SP_SUITE(sp_net,      test_net())
 SP_SUITE(sp_netlive,  test_netlive())
@@ -1516,6 +1701,7 @@ static void sp_register(void)
     unoauto_test_register("apps",        "spec:editor",      sp_editor);
     unoauto_test_register("apps",        "spec:music",       sp_music);
     unoauto_test_register("apps",        "spec:studio",      sp_studio);
+    unoauto_test_register("apps",        "spec:cxx",         sp_cxx);
     unoauto_test_register("network",     "spec:net",         sp_net);
     unoauto_test_register("network",     "spec:netlive",     sp_netlive);
     unoauto_test_register("interactive", "spec:interactive", sp_inter);

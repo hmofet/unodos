@@ -1641,6 +1641,56 @@ here are the ones only the booted machine can show.
   nor `pc64_tasks_idle_ms` pauses every task until it returns. Tasks MUST
   NOT open modal UI themselves.
 
+
+---
+
+## S-CXX, C++ modules and module failure (`../unocxx`, `uno_modfail.h`)
+
+A C++ module carries its own copy of the standard library (linked in by
+`ld -r`) and `unocxx`, which answers what that library asks of an OS. The
+sample module `APPS\CXXDEMO.UNO` (`apps/cxxdemo.cpp`) runs the runtime's
+checks when its window is built; the suite builds a scratch window and reads
+the verdict, then makes the module fail on purpose. Absent the module (a
+`UNO_CXX=0` build), S-CXX-01..08 SKIP.
+
+- **S-CXX-01** [auto] `CXXDEMO.UNO` loads as a unoui-class module, its
+  static constructors have run before its entry returns, and the loader has
+  recorded its address range (`uno_mod_owner`).
+- **S-CXX-02** [auto] Every check the module runs passes: containers,
+  strings, RTTI, `std::function`, `std::thread` with a `std::mutex` held
+  across a yield, `condition_variable`, `std::atomic`, `thread_local`,
+  `std::call_once`, `steady_clock` with `sleep_for`, `mt19937_64`, float
+  formatting, wide-character case, `strtod` (at least 15 checks).
+- **S-CXX-03** [auto] A library error on the main flow (`vector::at` past
+  the end) MUST fail the module, not the machine: control returns to the
+  caller's guard, the failure names `CXXDEMO.UNO` and `out_of_range`, it is
+  not marked as a task failure, and the registry marks the module failed.
+- **S-CXX-04** [auto] An allocation that cannot be met is a module failure
+  ("out of memory"), never a null pointer handed to code compiled to expect
+  an exception.
+- **S-CXX-05** [auto] A real throw (an empty `std::function`) that reaches
+  the unwinder stub fails the module naming the exception's type
+  (`bad_function_call`). This pins the `__cxa_exception` layout unocxx reads.
+- **S-CXX-06** [auto] A failure inside a task (a `std::thread` that calls
+  `abort`) ends that task only: the hook that started it returns normally,
+  the task is gone once the scheduler runs, and the failure is queued marked
+  `in_task` for the shell.
+- **S-CXX-07** [auto] The culprit is read off the caller's address: kernel
+  code belongs to no module (so the kernel's own `abort()` stays a panic) and
+  a module's data does.
+- **S-CXX-08** [auto] After those failures a guarded call into the same
+  image that does not fail returns normally and queues nothing: the guard
+  stack is balanced after every failure.
+- **S-CXX-09** [auto] The C library additions: `printf` `%f %e %g` with
+  width, precision and flags; `towlower`/`towupper`/`iswalpha` beyond ASCII;
+  `strtod`; double `floor`/`sqrt`/`fmod`; `strerror`.
+- **S-CXX-10** [auto] `uno_time_us` advances with real time;
+  `uno_time_wall_us` reads after 2020 when the RTC is alive and advances
+  with the monotonic clock.
+- **S-CXX-11** [manual] A unoui-class module that fails while its window is
+  open is replaced by a notice window naming the reason; closing the notice
+  and opening the app again loads a fresh copy. The desktop never stops.
+
 ---
 
 ## S-3D, uno3d software 3D pipeline (`../uno3d`)

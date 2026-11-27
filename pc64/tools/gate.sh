@@ -34,6 +34,14 @@ step "production build"
 fresh; sh ./build.sh >/dev/null
 step "debug build"
 fresh; UNO_DEBUG=1 sh ./build.sh >/dev/null
+# The C++ opt-out (decision 1 of docs/MAMMOTH-PORT-PLAN.md): the OS must still
+# build with no C++ compiler involved, and must not ship a stale C++ module.
+step "production build without C++ modules (UNO_CXX=0)"
+fresh; UNO_CXX=0 CXX=/nonexistent/g++ sh ./build.sh >/dev/null
+if [ -f build/esp/APPS/CXXDEMO.UNO ]; then
+    echo "gate: UNO_CXX=0 still shipped APPS/CXXDEMO.UNO"; exit 1
+fi
+
 step "unoweb-engine build (BROWSER_ENGINE=uw)"
 fresh; BROWSER_ENGINE=uw sh ./build.sh >/dev/null
 step "unoweb-engine debug build"
