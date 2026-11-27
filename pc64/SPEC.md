@@ -1591,6 +1591,58 @@ BROWSER, JS, STUDIO, PHOTOS, PAINT, GAME, INST, MAC, PY, LIBC, HV.
 
 ---
 
+## S-TSK, tasks (`../unosched/uno_task.c`, `pc64_tasks.c`)
+
+A task is a function on its own stack that runs until it yields. One
+processor, no preemption: code between two yields is atomic. The portable
+half is gated on the host by `sh unosched/build.sh` (66 checks under three
+calling conventions, plus a build that must lose updates); the contracts
+here are the ones only the booted machine can show.
+
+- **S-TSK-01** [auto] A spawned task MUST NOT run until the main flow runs
+  the scheduler. Runnable tasks take turns in table order, one slice each
+  per pass.
+- **S-TSK-02** [auto] After every task has been joined, detached-and-ended
+  or killed, `uno_task_count()` is 0. `uno_task_self()` is 0 on the main
+  flow.
+- **S-TSK-03** [auto] A switch MUST preserve everything a call preserves:
+  rbx, rbp, rdi, rsi, r12-r15, xmm6-xmm15, MXCSR and the x87 control word.
+  A computation interleaved with another by yields equals the same
+  computation run straight through, bit for bit.
+- **S-TSK-04** [auto] `uno_task_lock` held across a yield excludes every
+  other flow, the main flow included. A waiter gives the processor away;
+  on the main flow, waiting runs the tasks. Locks are not recursive: a
+  relock by the owner is reported, not waited on.
+- **S-TSK-05** [auto] `uno_task_sleep_ms(n)` resumes no earlier than n ms
+  later, with nothing driving it but the shell's idle wait
+  (`pc64_tasks_idle_ms`). With no calibrated TSC a sleep is one yield.
+- **S-TSK-06** [auto] `uno_task_checkpoint()` yields once the task has used
+  its slice (2 ms by default) and is free on the main flow.
+  `uno_sched_run(budget)` returns when the budget is spent, or sooner when
+  no task can make progress.
+- **S-TSK-07** [auto] `uno_task_kill_range(lo, hi)` kills every task whose
+  entry function lies in the range. The loader calls it before a user
+  module's pages are freed or reused, so no task is resumed into code that
+  is gone.
+- **S-TSK-08** [auto] `uno_fat_read_at` called from a task yields between
+  clusters and returns the same bytes as the same read on the main flow.
+  It is the only kernel loop that yields.
+- **S-TSK-09** [auto] A read that was suspended while any FAT write,
+  delete, rename or remount happened MUST fail with -1 instead of reading
+  on: its cluster chain may have moved. (Conservative: the event need not
+  have touched that file. File handles will narrow this.)
+- **S-TSK-10** [auto] The suite leaves no task alive.
+- **S-TSK-11** [host] A task that overruns its stack into the canary is
+  never resumed, is reported through `uno_task_plat_fault`, and its memory
+  is not returned to the heap it may have damaged.
+- **S-TSK-12** [host] A lock whose owner was killed is taken over by the
+  next waiter, with a report.
+- **S-TSK-13** [manual] A modal loop that calls neither `pc64_tasks_tick`
+  nor `pc64_tasks_idle_ms` pauses every task until it returns. Tasks MUST
+  NOT open modal UI themselves.
+
+---
+
 ## S-3D, uno3d software 3D pipeline (`../uno3d`)
 
 Matrix/vertex transform state is file-static with no accessors, so contracts

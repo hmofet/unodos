@@ -36,6 +36,9 @@
 #include "pyhost.h"
 #include "spec_media.h"
 #include "unoauto.h"
+#include "../unosched/uno_task.h"
+#include "pc64_tasks.h"
+#include "pc64_native.h"
 #include <string.h>
 #include <stdarg.h>
 
@@ -342,6 +345,214 @@ static void test_libc(void)
      * exactly cap-1 chars + NUL. Reaching the assert at all proves no hang. */
     { char b[8]; int n = snprintf(b, 8, "%s", "abcdefghijk");
       CHECK("S-LIBC-06", n == 11 && b[7] == 0 && strncmp(b, "abcdefg", 7) == 0); }
+}
+
+/* =================================================================== TASKS */
+/* The portable half has a host oracle (unosched/build.sh, 66 checks under
+ * three calling conventions).  These are the checks only the machine can
+ * make: the switch as THIS kernel was compiled, real time off the TSC, the
+ * shell's idle hook, and the one kernel loop that yields - the FAT read. */
+static char g_tk_log[32];
+static int  g_tk_n, g_tk_flag;
+static long g_tk_shared;
+static uno_task_mutex g_tk_lock;
+
+static void tk_abc(void *a)
+{ int i; for (i = 0; i < 3; i++) { if (g_tk_n < 31) g_tk_log[g_tk_n++] = *(char *)a; uno_task_yield(); } }
+
+typedef struct { unsigned long long seed, isum; double fsum; int yields; } TkMix;
+static void tk_mix_run(TkMix *m)
+{
+    unsigned long long a = m->seed, b = a * 3 + 1, c = a ^ 0x9E3779B97F4A7C15ull,
+                       d = a + 7, e = ~a, f = a << 3, g = a | 5, h = a * 11;
+    double p = (double)(m->seed % 97) + 0.5, q = p * 1.25, r = p - 3.0, s = q * r,
+           u = p / 7.0, v = q + 11.0, w = r * 0.5, x = s - u, y = v * 1.0001, z = w + x;
+    int i;
+    for (i = 0; i < 200; i++) {
+        a += b ^ (c >> 3); b = b * 5 + d; c ^= e + f; d += g; e = e * 7 + h;
+        f ^= a; g += b >> 7; h = h * 3 + c;
+        p = p * 1.000001 + q * 1e-7; q += r * 1e-6; r = r * 0.999999 + s * 1e-9;
+        s += u; u = u * 1.0000001 + v * 1e-8; v += w * 1e-6; w += x * 1e-7;
+        x = x * 0.9999999 + y * 1e-9; y += z * 1e-8; z += p * 1e-9;
+        if (m->yields) uno_task_yield();
+    }
+    m->isum = a ^ b ^ c ^ d ^ e ^ f ^ g ^ h;
+    m->fsum = p + q + r + s + u + v + w + x + y + z;
+}
+static void tk_mix(void *a) { tk_mix_run((TkMix *)a); }
+
+static void tk_rmw(void *a)
+{
+    int i; (void)a;
+    for (i = 0; i < 50; i++) {
+        long v;
+        uno_task_lock(&g_tk_lock);
+        v = g_tk_shared; uno_task_yield(); g_tk_shared = v + 1;
+        uno_task_unlock(&g_tk_lock);
+        uno_task_yield();
+    }
+}
+static void tk_sleep(void *a) { (void)a; uno_task_sleep_ms(30); g_tk_flag = 1; }
+static void tk_spin(void *a) { (void)a; while (!uno_task_cancelled()) uno_task_checkpoint(); }
+
+typedef struct { int vol; const char *path; unsigned char *buf; long want, got; } TkRead;
+static void tk_read(void *a)
+{ TkRead *r = (TkRead *)a; r->got = uno_fs_read_at(r->vol, r->path, 0, r->buf, r->want); }
+
+static unsigned long tk_switches(const char *name)
+{
+    uno_task_info in; int i;
+    for (i = 0; i < UNO_TASK_MAX; i++)
+        if (uno_task_stat(i, &in) && strcmp(in.name, name) == 0) return in.switches;
+    return 0;
+}
+static void tk_drain(void)
+{ int guard = 0; while (uno_sched_run(0) > 0 && ++guard < 200000) uno_dbg_heartbeat(); }
+
+static void test_tasks(void)
+{
+    int have_clock = uno_native_tsc_per_us() != 0;
+
+    /* S-TSK-01: tasks do not run until the scheduler does, take turns in
+     * spawn order, and leave nothing behind */
+    {
+        char a = 'a', b = 'b', c = 'c';
+        uno_task *ta, *tb, *tc;
+        int before;
+        g_tk_n = 0; memset(g_tk_log, 0, sizeof g_tk_log);
+        ta = uno_task_spawn(tk_abc, &a, 0, "a");
+        tb = uno_task_spawn(tk_abc, &b, 0, "b");
+        tc = uno_task_spawn(tk_abc, &c, 0, "c");
+        before = g_tk_n;
+        tk_drain();
+        if (!ta || !tb || !tc) BAD("S-TSK-01", "spawn failed");
+        else if (before != 0) BAD("S-TSK-01", "a task ran before the scheduler");
+        else if (strcmp(g_tk_log, "abcabcabc") != 0) BAD("S-TSK-01", "order %s", g_tk_log);
+        else OK("S-TSK-01");
+        uno_task_join(ta); uno_task_join(tb); uno_task_join(tc);
+        CHECK("S-TSK-02", uno_task_count() == 0 && uno_task_self() == 0);
+    }
+
+    /* S-TSK-03: every register a call preserves survives a switch, integer
+     * and SSE alike - the same loop interleaved against itself must equal the
+     * loop run straight through, bit for bit */
+    {
+        TkMix r1 = { 12345, 0, 0, 0 }, r2 = { 987654321, 0, 0, 0 };
+        TkMix m1 = { 12345, 0, 0, 1 }, m2 = { 987654321, 0, 0, 1 };
+        uno_task *t1, *t2;
+        tk_mix_run(&r1); tk_mix_run(&r2);
+        t1 = uno_task_spawn(tk_mix, &m1, 0, "mix1");
+        t2 = uno_task_spawn(tk_mix, &m2, 0, "mix2");
+        tk_drain();
+        if (!t1 || !t2) BAD("S-TSK-03", "spawn failed");
+        else if (m1.isum != r1.isum || m2.isum != r2.isum) BAD("S-TSK-03", "integer state");
+        else if (m1.fsum != r1.fsum || m2.fsum != r2.fsum) BAD("S-TSK-03", "SSE state");
+        else OK("S-TSK-03");
+        uno_task_join(t1); uno_task_join(t2);
+    }
+
+    /* S-TSK-04: a lock held across a yield excludes every other flow */
+    {
+        uno_task *t[4]; int i;
+        g_tk_shared = 0; g_tk_lock.owner = 0;
+        for (i = 0; i < 4; i++) t[i] = uno_task_spawn(tk_rmw, 0, 0, "rmw");
+        tk_drain();
+        if (g_tk_shared != 200) BAD("S-TSK-04", "lost updates: %ld of 200", g_tk_shared);
+        else OK("S-TSK-04");
+        for (i = 0; i < 4; i++) uno_task_join(t[i]);
+    }
+
+    /* S-TSK-05: a sleeping task wakes on time, driven by nothing but the
+     * shell's idle wait */
+    if (!have_clock) SKIP("S-TSK-05", "TSC not calibrated");
+    else {
+        unsigned long long per = uno_native_tsc_per_us(), t0 = uno_native_rdtsc(), ms = 0;
+        uno_task *t = uno_task_spawn(tk_sleep, 0, 0, "sleep");
+        g_tk_flag = 0;
+        while (!g_tk_flag && ms < 1000) {
+            pc64_tasks_idle_ms(2);
+            ms = (uno_native_rdtsc() - t0) / per / 1000;
+            uno_dbg_heartbeat();
+        }
+        if (!g_tk_flag) BAD("S-TSK-05", "never woke");
+        else if (ms < 30 || ms > 250) BAD("S-TSK-05", "woke after %d ms, asked for 30", (int)ms);
+        else OK("S-TSK-05");
+        uno_task_join(t);
+    }
+
+    /* S-TSK-06: a task that never yields by itself is sliced by its
+     * checkpoints, and the scheduler hands the frame back on its budget */
+    if (!have_clock) { SKIP("S-TSK-06", "TSC not calibrated"); SKIP("S-TSK-07", "TSC not calibrated"); }
+    else {
+        unsigned long long per = uno_native_tsc_per_us(), t0, us;
+        unsigned long sw;
+        uno_task *t = uno_task_spawn(tk_spin, 0, 0, "spin");
+        t0 = uno_native_rdtsc();
+        uno_sched_run(20000);
+        us = (uno_native_rdtsc() - t0) / per;
+        sw = tk_switches("spin");
+        if (!t) BAD("S-TSK-06", "spawn failed");
+        else if (us < 20000 || us > 200000) BAD("S-TSK-06", "a 20 ms budget ran %d us", (int)us);
+        else if (sw < 3) BAD("S-TSK-06", "only %d slices in 20 ms", (int)sw);
+        else OK("S-TSK-06");
+        /* S-TSK-07: unloading a module kills the tasks whose code it holds */
+        { int n = uno_task_kill_range((const void *)(size_t)tk_spin,
+                                      (const char *)(size_t)tk_spin + 1);
+          CHECK("S-TSK-07", n == 1 && uno_task_count() == 0); }
+    }
+
+    /* S-TSK-08 / S-TSK-09: the FAT read loop yields.  The kernel image is the
+     * one large file every boot volume is sure to hold. */
+    {
+        static const char path[] = "EFI\\BOOT\\BOOTX64.EFI";
+        int nv = uno_fs_volumes(), i, vol = -1;
+        long want = 0;
+        for (i = 0; i < nv && vol < 0; i++)
+            if (uno_fs_kind(i) == 1 && uno_fs_size(i, path) > 1024 * 1024) vol = i;
+        if (vol >= 0) { want = uno_fs_size(vol, path); if (want > 3 * 1024 * 1024) want = 3 * 1024 * 1024; }
+        if (vol < 0) { SKIP("S-TSK-08", "no native FAT volume holds the kernel image");
+                       SKIP("S-TSK-09", "no native FAT volume holds the kernel image"); }
+        else if (!have_clock) { SKIP("S-TSK-08", "TSC not calibrated"); SKIP("S-TSK-09", "TSC not calibrated"); }
+        else {
+            unsigned char *ref = (unsigned char *)malloc((unsigned long)want);
+            unsigned char *got = (unsigned char *)malloc((unsigned long)want);
+            if (!ref || !got) { BAD("S-TSK-08", "no memory for two %ld-byte buffers", want);
+                                SKIP("S-TSK-09", "no memory"); }
+            else {
+                TkRead r; uno_task *t; unsigned long sw; int passes = 0;
+                long n0 = uno_fs_read_at(vol, path, 0, ref, want);     /* main flow: the reference */
+                r.vol = vol; r.path = path; r.buf = got; r.want = want; r.got = -2;
+                uno_sched_set_slice_us(200);   /* short, so even fast storage is sliced */
+                t = uno_task_spawn(tk_read, &r, 0, "read");
+                while (t && !uno_task_done(t) && ++passes < 100000) { uno_sched_run(0); uno_dbg_heartbeat(); }
+                sw = tk_switches("read");
+                if (n0 != want) BAD("S-TSK-08", "reference read %ld of %ld", n0, want);
+                else if (r.got != want) BAD("S-TSK-08", "task read %ld of %ld", r.got, want);
+                else if (memcmp(ref, got, (size_t)want) != 0) BAD("S-TSK-08", "a sliced read returned different bytes");
+                else if (sw < 3) BAD("S-TSK-08", "a %ld-byte read never yielded (%d slices)", want, (int)sw);
+                else OK("S-TSK-08");
+                uno_task_join(t);
+
+                /* a reader that was away while a chain could have moved must
+                 * fail, not read on.  Deleting a name that does not exist is
+                 * such an event and changes nothing on the disk. */
+                r.got = -2;
+                t = uno_task_spawn(tk_read, &r, 0, "read2");
+                uno_sched_run(0);
+                if (!t || uno_task_done(t)) BAD("S-TSK-09", "the read finished in one slice; nothing to test");
+                else {
+                    uno_fat_delete(uno_fs_fat_index(vol), "TSKNONE.TMP");
+                    tk_drain();
+                    if (r.got != -1) BAD("S-TSK-09", "a stale read returned %ld, not -1", r.got);
+                    else OK("S-TSK-09");
+                }
+                uno_task_join(t);
+                uno_sched_set_slice_us(2000);
+            }
+            free(ref); free(got);
+        }
+    }
+    CHECK("S-TSK-10", uno_task_count() == 0);
 }
 
 /* ====================================================================== JS */
@@ -1265,6 +1476,7 @@ static void test_dbg(void)
     { int b = g_fail; (void)ctx; call; return g_fail - b; }
 SP_SUITE(sp_fat,      test_fat())
 SP_SUITE(sp_libc,     test_libc())
+SP_SUITE(sp_tasks,    test_tasks())
 SP_SUITE(sp_font,     test_font())
 SP_SUITE(sp_js,       test_js())
 SP_SUITE(sp_css,      test_css())
@@ -1296,6 +1508,7 @@ static void sp_register(void)
     unoauto_test_register("system",      "spec:css",         sp_css);
     unoauto_test_register("system",      "spec:webjs",       sp_webjs);
     unoauto_test_register("system",      "spec:dbg",         sp_dbg);
+    unoauto_test_register("system",      "spec:tasks",       sp_tasks);
     unoauto_test_register("frameworks",  "spec:unoui",       sp_unoui);
     unoauto_test_register("frameworks",  "spec:uno3d",       sp_uno3d);
     unoauto_test_register("frameworks",  "spec:seq",         sp_seq);
