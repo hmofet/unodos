@@ -68,6 +68,22 @@ uc_proc *uc_proc_spawn(const char *cmdline, const char *cwd);
 uc_proc *uc_proc_spawn_pipes(const char *cmdline, const char *cwd);
 int uc_proc_read_err(uc_proc *p, char *buf, int cap);
 
+/* Close the child's stdin, so a child that reads UNTIL END OF INPUT can finish
+ * (UCD-30).
+ *
+ * Without this the seam can only express "a child I keep talking to", and a
+ * whole class of ordinary commands cannot be run at all: `git hash-object
+ * --stdin` hashes what it is given and cannot know it has all of it until the
+ * pipe closes, and the same is true of `git update-index --index-info` and
+ * `git commit -F -`. Feeding those on stdin is not a preference - it is what
+ * keeps a file name or a commit message out of a command line that a shell
+ * will parse.
+ *
+ * Writing after this does nothing rather than crashing, and uc_proc_free()
+ * remains safe to call afterwards. pc64 has no children and answers by doing
+ * nothing, like the rest of this seam. */
+void uc_proc_close_stdin(uc_proc *p);
+
 /* Turn a (volume, directory) - which is how the editor addresses everything -
  * into a working directory a child can be started in.  1 if it filled `out`.
  *

@@ -29,6 +29,7 @@
  * ======================================================================== */
 #include "unocode.h"
 #include "uc_lsp.h"
+#include "uc_scm.h"
 
 static UcDoc  g_doc[UC_DOC_MAX];
 static int    g_ndoc, g_active;
@@ -473,36 +474,16 @@ static void base_snapshot(UcDoc *d)
     d->baselen = d->len;
 }
 
-/* Which lines differ from the snapshot taken at open/save.  This is the
- * gutter's "modified" mark - a version-control-shaped signal on a machine with
- * no version control, and honest about being line-for-line rather than a real
- * diff: it compares line N with line N of the base, so an inserted line marks
- * everything below it.  That is the same thing VS Code shows before the first
- * commit, and it costs one string compare. */
-int uc_line_changed(UcDoc *d, int line)
-{
-    /* The painter walks the visible lines in order, so where line N started in
-     * the base text is remembered and line N+1 resumes from it.  Without that,
-     * finding the base line means counting newlines from byte zero EVERY time,
-     * and thirty visible lines cost thirty passes over the file per frame. */
-    static UcDoc      *c_doc;
-    static const char *c_base;
-    static int         c_line, c_off;
-    int s, e, n, i, bs = 0, be, bn, bl = 0;
-    if (!d || !d->base) return 0;
-    s = uc_line_start(d, line);
-    e = uc_line_end(d, line);
-    n = e - s;
-    if (d == c_doc && d->base == c_base && line >= c_line) { bl = c_line; bs = c_off; }
-    for (i = bs; i < d->baselen && bl < line; i++) if (d->base[i] == '\n') { bs = i + 1; bl++; }
-    c_doc = d; c_base = d->base; c_line = bl; c_off = bs;
-    if (bl < line) return 2;                        /* past the end: added    */
-    be = bs;
-    while (be < d->baselen && d->base[be] != '\n') be++;
-    bn = be - bs;
-    if (bn == n && !memcmp(d->text + s, d->base + bs, (unsigned long)n)) return 0;
-    return 1;
-}
+/* The local history - the text as it was at open or last save - is still
+ * taken, and is still what the gutter falls back to where there is no git
+ * (pc64, a folder outside a repository, a repository with no commit yet).
+ * What is GONE is uc_line_changed(), which answered "has this line changed"
+ * by comparing line N with line N of that snapshot.  That is one string
+ * compare per visible line and it is wrong the moment anything is inserted:
+ * every line below shifts by one, compares unequal, and the gutter paints
+ * the rest of the file.  uc_scm.c does the comparison now, as a real diff,
+ * against HEAD where there is a HEAD (UCD-29).
+ */
 
 /* ---- undo ------------------------------------------------------------------ */
 static void undo_drop(UcEdit *e)
@@ -1589,6 +1570,10 @@ int uc_doc_save(UcDoc *d)
         d->saved_at = d->undo_at;
         d->exists = 1;
         base_snapshot(d);
+        /* The snapshot an untracked file is compared against has just been
+         * replaced, so the cached diff was computed from a buffer that is no
+         * longer there (UCD-29). */
+        uc_scm_invalidate(d);
         uc_api_fire_save(d);
         uc_lsp_did_save(d);
     } else {

@@ -65,6 +65,7 @@ void pc64_clock_tick(void);
 #include "uno_devmgr.h"      /* UNO_MODF_DRV: a driver is not a desktop app      */
 #include "pyhost.h"          /* Python-runtime + Python-app module tiers         */
 #include "uno_modfail.h"      /* a module that fails is closed, not the machine   */
+#include "uno_filedlg.h"      /* the system clipboard lives here                  */
 #include "unolog.h"
 #include "../unosched/uno_task.h"   /* reaping a failed module's tasks          */
 #include "installer.h"       /* install to a local disk (the Install app) */
@@ -5835,23 +5836,43 @@ int pc64_shell_screen_text(char *out, int cap)
     return k;
 }
 
-static char g_shell_clip[512];
-static int  g_shell_clip_n;
-int pc64_shell_clip_set(const char *s)
+/* THE SYSTEM CLIPBOARD (uno_filedlg.h): UTF-8 text of any length up to 16 MB,
+ * on the heap. It replaced a 512-byte shell buffer on 2026-11-27, when a text
+ * editor became one of its users; the scripting surface's pair below sits on
+ * it unchanged, so a script and an app see the same clipboard. */
+#define CLIP_MAX (16L << 20)
+extern void *malloc(unsigned long);      /* pc64_libc.c; as declared below too */
+extern void  free(void *);
+static char *g_clip;
+static long  g_clip_n;
+int uno_clip_set(const char *s, long n)
 {
-    int n = 0;
+    char *p;
     if (!s) return 0;
-    while (s[n] && n < (int)sizeof g_shell_clip - 1) { g_shell_clip[n] = s[n]; n++; }
-    g_shell_clip[n] = 0; g_shell_clip_n = n;
+    if (n < 0) { n = 0; while (s[n]) n++; }
+    if (n > CLIP_MAX) n = CLIP_MAX;
+    p = (char *)malloc((unsigned long)n + 1);
+    if (!p) return 0;
+    memcpy(p, s, (size_t)n); p[n] = 0;
+    free(g_clip);
+    g_clip = p; g_clip_n = n;
     return 1;
 }
+long uno_clip_get(char *out, long cap)
+{
+    long n = g_clip_n;
+    if (out && cap > 0) {
+        if (n > cap - 1) n = cap - 1;
+        if (n > 0) memcpy(out, g_clip, (size_t)n);
+        out[n > 0 ? n : 0] = 0;
+    }
+    return g_clip_n;
+}
+int pc64_shell_clip_set(const char *s) { return uno_clip_set(s, -1); }
 int pc64_shell_clip_get(char *out, int cap)
 {
-    int n = 0;
-    if (!out || cap <= 0) return 0;
-    while (g_shell_clip[n] && n < cap - 1) { out[n] = g_shell_clip[n]; n++; }
-    out[n] = 0;
-    return n;
+    long full = uno_clip_get(out, cap);
+    return (int)(full < cap ? full : (cap > 0 ? cap - 1 : 0));
 }
 
 /* ---- app control (production; unoscript app.ctrl / app.msg) ----------------

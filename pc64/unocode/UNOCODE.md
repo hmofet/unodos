@@ -345,6 +345,21 @@ Notable keys: `editor.fontSize` `editor.tabSize` `editor.insertSpaces`
 `terminal.integrated.fontSize` `extensions.autoActivate`
 `extensions.fuelPerSlice` `extensions.heapMB` `extensions.disabled`.
 
+**One key here is ours and has no VS Code equivalent**:
+`editor.fontAntialiasing`, one of `auto` (the default) | `grayscale` |
+`subpixel`. VS Code never needed it because a browser engine takes the answer
+from the OS; this renders its own glyphs and so has to be told.
+
+`auto` means "leave whatever the platform chose", and it is a real value rather
+than a missing one, because the right answer genuinely differs by platform.
+pc64 owns its panel and knows the subpixels are RGB-striped in the order its
+filter assumes, so it keeps subpixel AA. A desktop window has no such
+guarantee - the display may be rotated, pentile, a projector, or an RDP session
+resampling on the way out - and a wrong guess does not degrade gracefully, it
+paints orange down the left of every stem and blue down the right. So the
+hosted build's platform default is greyscale, set in `boot_app()`, and only an
+explicit setting overrides it.
+
 ---
 
 ## 6. Keybindings

@@ -26,6 +26,7 @@
  * volume with 8.3 names cannot hold enough entries for the difference to show.
  * ======================================================================== */
 #include "unocode.h"
+#include "uc_scm.h"
 
 /* ---- problems --------------------------------------------------------------- */
 #define PROB_MAX 128
@@ -311,12 +312,53 @@ static void icon_gear(int x, int y, int s, fb_px c)
 /* ---- activity bar --------------------------------------------------------------- */
 #define ACT_ICON 34
 
+/* Which icon the keyboard is on while the activity bar has focus (UCD-37a).
+ * UC_VIEW_N is the settings gear, which sits after the views and is a target
+ * like any other - it just happens to be pinned to the bottom. */
+static int g_act_focus;
+
+/* A focus ring, in the theme's focusBorder - EXCEPT where that colour is
+ * invisible against what it is being drawn on.
+ *
+ * Dark+ sets focusBorder to #007FD4 and the status bar to #007ACC. Those are
+ * four points apart in blue and identical in red and green, so the ring around
+ * a focused status-bar item was rendered perfectly and could not be seen at
+ * all - 108 pixels of it, in a colour nobody could distinguish from the strip
+ * behind it. A focus indicator that cannot be seen is not a focus indicator,
+ * and this is the one task where that is the entire point.
+ *
+ * So the caller says what the ring sits ON, and a focusBorder too close to it
+ * is replaced by whichever of black or white the background is furthest from.
+ * The theme still wins wherever it is legible, which is almost everywhere and
+ * always in the high-contrast themes. */
+static int lum_of(fb_px c)
+{
+    return ((int)(c & 0xFF) * 77 + (int)((c >> 8) & 0xFF) * 150 +
+            (int)((c >> 16) & 0xFF) * 29) >> 8;
+}
+
+static void focus_ring(int x, int y, int w, int h, fb_px on)
+{
+    fb_px c = uc_col(UC_C_FOCUS_BORDER);
+    int d = lum_of(c) - lum_of(on);
+    if (d < 0) d = -d;
+    if (d < 48) c = lum_of(on) < 128 ? FB_RGB(255, 255, 255) : FB_RGB(0, 0, 0);
+    fb_hline(x, y, w, c);
+    fb_hline(x, y + h - 1, w, c);
+    fb_vline(x, y, h, c);
+    fb_vline(x + w - 1, y, h, c);
+}
+
 void uc_activity_draw(UcRect r)
 {
     int i, y = r.y + 4;
+    int showfocus = (UC.focus == UC_F_ACTIVITY);
     fb_fill_rect(r.x, r.y, r.w, r.h, uc_col(UC_C_ACTIVITY_BG));
     fb_vline(r.x + r.w - 1, r.y, r.h, uc_col(UC_C_ACTIVITY_BORDER));
     for (i = 0; i < UC_VIEW_N; i++) {
+        if (showfocus && i == g_act_focus)
+            focus_ring(r.x + 2, y - 1, r.w - 5, ACT_ICON + 2,
+                       uc_col(UC_C_ACTIVITY_BG));
         int active = UC.sidebar_visible && UC.view == i;
         fb_px c = active ? uc_col(UC_C_ACTIVITY_FG) : uc_col(UC_C_ACTIVITY_DIM);
         int ix = r.x + (r.w - 22) / 2, iy = y + 6;
@@ -349,7 +391,43 @@ void uc_activity_draw(UcRect r)
         y += ACT_ICON + 6;
     }
     /* the settings gear pinned to the bottom */
+    if (showfocus && g_act_focus == UC_VIEW_N)
+        focus_ring(r.x + 2, r.y + r.h - 35, r.w - 5, 28,
+                   uc_col(UC_C_ACTIVITY_BG));
     icon_gear(r.x + (r.w - 22) / 2, r.y + r.h - 32, 22, uc_col(UC_C_ACTIVITY_DIM));
+}
+
+/* Up/Down walk the icons, Enter or Space opens one, Escape hands focus back to
+ * the editor.  Home and End because a list of eight that cannot be jumped is a
+ * list somebody arrows through eight times. */
+int uc_activity_key(int key, int mods)
+{
+    int last = UC_VIEW_N;               /* inclusive: the gear is the last one */
+    (void)mods;
+    switch (key) {
+    case UI_KEY_UP:
+        g_act_focus = g_act_focus > 0 ? g_act_focus - 1 : last;
+        return 1;
+    case UI_KEY_DOWN:
+        g_act_focus = g_act_focus < last ? g_act_focus + 1 : 0;
+        return 1;
+    case UI_KEY_HOME: g_act_focus = 0;    return 1;
+    case UI_KEY_END:  g_act_focus = last; return 1;
+    case UI_KEY_ESC:
+        uc_focus(UC_F_EDITOR);
+        return 1;
+    case UI_KEY_ENTER:
+    case ' ':
+        if (g_act_focus == UC_VIEW_N) uc_cmd_run("workbench.action.openSettingsJson");
+        /* uc_show_view rather than uc_toggle_sidebar: arriving here by keyboard
+         * and pressing Enter means "show me this", and the three-state toggle
+         * would CLOSE the view whenever it was already the current one - so the
+         * first Enter after F6 would hide the side bar. */
+        else uc_show_view(g_act_focus);
+        return 1;
+    default: break;
+    }
+    return 0;
 }
 
 int uc_activity_hit(UcRect r, int x, int y)
@@ -984,30 +1062,127 @@ static void sidebar_search(UcRect r)
     }
 }
 
+/* ---- source control (UCD-31) -----------------------------------------------
+ *
+ * Two sections, because git has two: what is STAGED and what is merely
+ * changed. A file can be in both at once - staged edits with newer unstaged
+ * ones on top - and it gets a row in each, which is what `git status` means
+ * and what makes "stage" and "unstage" separate acts rather than a toggle.
+ *
+ * The button on each row is the ACTION, not the state: a row under Changes
+ * offers to stage it, a row under Staged Changes offers to take it back.
+ */
+static int g_scmscroll, g_scmsel = -1;
+
+typedef struct { short idx; unsigned char staged; } ScmRow;
+#define SCM_ROWS 512
+static ScmRow g_scmrow[SCM_ROWS];
+static int    g_nscmrow;
+
+/* One flat list of rows, so the hit test and the painter agree by
+ * construction rather than by both being written the same way twice. */
+static void scm_rows(void)
+{
+    int i;
+    g_nscmrow = 0;
+    for (i = 0; i < uc_scm_changes() && g_nscmrow < SCM_ROWS; i++) {
+        const UcScmEntry *e = uc_scm_change(i);
+        if (e && e->x != ' ' && e->x != '?') {
+            g_scmrow[g_nscmrow].idx = (short)i;
+            g_scmrow[g_nscmrow].staged = 1;
+            g_nscmrow++;
+        }
+    }
+    for (i = 0; i < uc_scm_changes() && g_nscmrow < SCM_ROWS; i++) {
+        const UcScmEntry *e = uc_scm_change(i);
+        if (e && (e->y != ' ' || e->x == '?')) {
+            g_scmrow[g_nscmrow].idx = (short)i;
+            g_scmrow[g_nscmrow].staged = 0;
+            g_nscmrow++;
+        }
+    }
+}
+
+/* The last path component, which is what a narrow panel has room for. */
+static const char *leaf_of(const char *p)
+{
+    const char *s = p;
+    for (; *p; p++) if (*p == '/' || *p == '\\') s = p + 1;
+    return s;
+}
+
+/* Asked for once when the panel comes into view, and again after anything
+ * that changes the repository.  Not on a timer: until file watching lands
+ * (UCD-41) there is nothing to notice a change made outside the editor, and a
+ * poll that spawns two git children a second to find that out almost never is
+ * a worse trade than a Refresh command. */
+static int g_scm_shown;
+
 static void sidebar_scm(UcRect r)
 {
-    int i, rh = row_h(), y = r.y + 4, n = 0;
-    uc_ui_text(r.x + 8, y, "LOCAL CHANGES", uc_col(UC_C_SIDEBAR_TITLE));
-    y += rh + 2;
-    for (i = 0; i < uc_doc_count(); i++) {
-        UcDoc *d = uc_doc_at(i);
-        char t[24];
-        if (!d->dirty) continue;
-        uc_doc_title(d, t, sizeof t);
-        uc_ui_text(r.x + 14, y, t, uc_col(UC_C_GIT_MODIFIED));
-        uc_ui_text(r.x + r.w - 20, y, "M", uc_col(UC_C_GIT_MODIFIED));
-        y += rh;
-        n++;
-    }
-    if (!n) {
-        uc_ui_text(r.x + 10, y, "No unsaved changes.", uc_col(UC_C_BREADCRUMB_FG));
+    int rh = row_h(), y = r.y + 4, i, shown = 0, was_staged = -1;
+    fb_px dim = uc_col(UC_C_BREADCRUMB_FG);
+
+    if (!g_scm_shown) { g_scm_shown = 1; uc_scm_status_refresh(); }
+
+    if (!uc_scm_repo()) {
+        uc_ui_text(r.x + 8, y, "SOURCE CONTROL", uc_col(UC_C_SIDEBAR_TITLE));
         y += rh + 6;
-        uc_ui_text(r.x + 10, y, "UnoCode tracks local edits", uc_col(UC_C_BREADCRUMB_FG));
+        uc_ui_text(r.x + 10, y, "No git repository here.", dim);
+        y += rh + 6;
+        uc_ui_text(r.x + 10, y, "The gutter still marks what", dim);
         y += rh;
-        uc_ui_text(r.x + 10, y, "against the file as opened;", uc_col(UC_C_BREADCRUMB_FG));
+        uc_ui_text(r.x + 10, y, "changed since the file was", dim);
         y += rh;
-        uc_ui_text(r.x + 10, y, "there is no repository here.", uc_col(UC_C_BREADCRUMB_FG));
+        uc_ui_text(r.x + 10, y, "opened or last saved.", dim);
+        return;
     }
+
+    uc_ui_text(r.x + 8, y, uc_scm_branch_name(), uc_col(UC_C_SIDEBAR_TITLE));
+    if (uc_scm_busy()) uc_ui_text(r.x + r.w - 60, y, "working", dim);
+    y += rh + 4;
+
+    scm_rows();
+    if (!g_nscmrow) {
+        uc_ui_text(r.x + 10, y, "No changes.", dim);
+        return;
+    }
+    for (i = g_scmscroll; i < g_nscmrow && y + rh <= r.y + r.h; i++) {
+        const UcScmEntry *e = uc_scm_change(g_scmrow[i].idx);
+        int staged = g_scmrow[i].staged;
+        char letter[2];
+        if (!e) continue;
+        if (staged != was_staged) {
+            uc_ui_text(r.x + 8, y, staged ? "STAGED CHANGES" : "CHANGES",
+                       uc_col(UC_C_SIDEBAR_TITLE));
+            y += rh;
+            was_staged = staged;
+            if (y + rh > r.y + r.h) break;
+        }
+        if (i == g_scmsel)
+            fb_fill_rect(r.x, y, r.w, rh, uc_col(UC_C_LIST_SEL_BG));
+        letter[0] = staged ? e->x : (e->x == '?' ? '?' : e->y);
+        letter[1] = 0;
+        uc_ui_text_fit(r.x + 16, y, leaf_of(e->path), r.w - 62,
+                       letter[0] == 'D' ? uc_col(UC_C_GIT_DELETED) :
+                       letter[0] == '?' || letter[0] == 'A'
+                           ? uc_col(UC_C_GIT_ADDED)
+                           : uc_col(UC_C_GIT_MODIFIED));
+        uc_ui_text(r.x + r.w - 34, y, staged ? "-" : "+", dim);
+        uc_ui_text(r.x + r.w - 18, y, letter, dim);
+        y += rh;
+        shown++;
+    }
+    (void)shown;
+}
+
+/* The row the panel is pointing at, for the commands. */
+int uc_scm_sel_row(int *staged)
+{
+    scm_rows();
+    if (g_scmsel < 0 || g_scmsel >= g_nscmrow) return -1;
+    if (staged) *staged = g_scmrow[g_scmsel].staged;
+    return g_scmrow[g_scmsel].idx;
 }
 
 static void sidebar_run(UcRect r)
@@ -1108,6 +1283,7 @@ void uc_sidebar_draw(UcRect r)
     uc_ui_text(r.x + 10, r.y + 6, view_title(UC.view), uc_col(UC_C_SIDEBAR_TITLE));
     body = (UcRect){ r.x, r.y + th, r.w - 1, r.h - th };
     fb_set_clip(body.x, body.y, body.w, body.h);
+    if (UC.view != UC_VIEW_SCM) g_scm_shown = 0;
     switch (UC.view) {
     case UC_VIEW_EXPLORER:   sidebar_explorer(body); break;
     case UC_VIEW_SEARCH:     sidebar_search(body); break;
@@ -1148,6 +1324,10 @@ int uc_sidebar_event(UcRect r, const unoui_event *e)
         } else if (UC.view == UC_VIEW_SEARCH) {
             g_hitscroll += e->wheel * 3;
             if (g_hitscroll < 0) g_hitscroll = 0;
+        } else if (UC.view == UC_VIEW_SCM) {
+            g_scmscroll += e->wheel * 3;
+            if (g_scmscroll < 0) g_scmscroll = 0;
+            if (g_scmscroll > g_nscmrow - 1) g_scmscroll = g_nscmrow > 0 ? g_nscmrow - 1 : 0;
         } else if (UC.view == UC_VIEW_ASSIST)
             return uc_ai_event(r, e);
         return 1;
@@ -1176,6 +1356,28 @@ int uc_sidebar_event(UcRect r, const unoui_event *e)
     if (UC.view == UC_VIEW_EXTENSIONS) {
         int k = (e->y - (r.y + th + 4)) / (rh * 2 + 4);
         if (k >= 0 && k < uc_ext_count()) g_extsel = k;
+        return 1;
+    }
+    if (UC.view == UC_VIEW_SCM) {
+        /* The painter inserts a section heading before the first row of each
+         * section, so the row a y lands on is counted the same way rather
+         * than divided out - two places computing one layout is how a click
+         * ends up one row off. */
+        int y = r.y + th + 4 + row_h() + 4, i, was = -1;
+        scm_rows();
+        for (i = g_scmscroll; i < g_nscmrow; i++) {
+            if (g_scmrow[i].staged != was) { was = g_scmrow[i].staged; y += rh; }
+            if (e->y >= y && e->y < y + rh) {
+                g_scmsel = i;
+                /* the action column, at the right edge */
+                if (e->x >= r.x + r.w - 40) {
+                    if (g_scmrow[i].staged) uc_scm_unstage_file(g_scmrow[i].idx);
+                    else                    uc_scm_stage_file(g_scmrow[i].idx);
+                }
+                break;
+            }
+            y += rh;
+        }
         return 1;
     }
     return 1;
@@ -1376,7 +1578,57 @@ static int g_probsel, g_probscroll, g_outscroll;
 /* Where the E/W counts were painted, so a click on them can reach the panel
  * they are about.  Measured rather than assumed: the folder name sits to their
  * left and its width is whatever the workspace is called. */
-static int g_status_ew_x, g_status_ew_end;
+/* ---- the status bar's items (UCD-37a) -------------------------------------
+ * The bar used to be a chain of x-range guesses in its event handler, written
+ * from memory of what the drawing code had done - and it had already been
+ * wrong once, sending every click on the error count to the Explorer, which
+ * the comment there records. The draw now RECORDS what it placed and where,
+ * and the keyboard and the mouse both read that. One layout, one truth.
+ *
+ * Recording every item, not only the clickable ones: an item a screen reader
+ * should read is not the same set as an item a click should activate, and
+ * UCD-37b needs the larger one. */
+#define UC_SI_MAX 12
+enum { SI_INFO = 0, SI_FOLDER, SI_BRANCH, SI_PROBLEMS, SI_POSITION, SI_LANGUAGE };
+typedef struct { int x, w, act; const char *name; } UcStatusItem;
+static UcStatusItem g_sitem[UC_SI_MAX];
+static int g_nsitem, g_status_focus;
+
+static void sitem(int x, int w, int act, const char *name)
+{
+    if (g_nsitem >= UC_SI_MAX || w <= 0) return;
+    g_sitem[g_nsitem].x = x;
+    g_sitem[g_nsitem].w = w;
+    g_sitem[g_nsitem].act = act;
+    g_sitem[g_nsitem].name = name;
+    g_nsitem++;
+}
+
+/* Left to right, which is the order a keyboard should walk them and NOT the
+ * order they are drawn in - the right-hand group lays itself out backwards
+ * from the right edge (see the comment on uc_status_draw). */
+static void sitem_sort(void)
+{
+    int i, j;
+    for (i = 1; i < g_nsitem; i++) {
+        UcStatusItem t = g_sitem[i];
+        for (j = i; j > 0 && g_sitem[j - 1].x > t.x; j--) g_sitem[j] = g_sitem[j - 1];
+        g_sitem[j] = t;
+    }
+}
+
+static void sitem_activate(int i)
+{
+    if (i < 0 || i >= g_nsitem) return;
+    switch (g_sitem[i].act) {
+    case SI_FOLDER:   uc_toggle_sidebar(UC_VIEW_EXPLORER); break;
+    case SI_BRANCH:   uc_show_view(UC_VIEW_SCM);           break;
+    case SI_PROBLEMS: uc_toggle_panel(UC_PANEL_PROBLEMS);  break;
+    case SI_POSITION: uc_quick_open(UC_Q_LINE);            break;
+    case SI_LANGUAGE: uc_quick_open(UC_Q_LANG);            break;
+    default: break;                       /* informational: nothing to open */
+    }
+}
 
 static void panel_problems(UcRect r)
 {
@@ -1538,6 +1790,7 @@ void uc_status_draw(UcRect r)
     fb_px bg = uc_doc_count() ? uc_col(UC_C_STATUS_BG) : uc_col(UC_C_STATUS_NOFOLDER);
     fb_px fg = uc_col(UC_C_STATUS_FG);
     fb_fill_rect(r.x, r.y, r.w, r.h, bg);
+    g_nsitem = 0;
 
     /* right, in VS Code's order: position, indentation, encoding, EOL, language */
     x = r.x + r.w - 10;
@@ -1546,6 +1799,7 @@ void uc_status_draw(UcRect r)
         const char *lang = L ? L->name : "Plain Text";
         x -= uc_ui_text_w(lang);
         uc_ui_text(x, ty, lang, fg);
+        sitem(x, uc_ui_text_w(lang), SI_LANGUAGE, "Language Mode");
         x -= 16;
     }
     {
@@ -1558,10 +1812,12 @@ void uc_status_draw(UcRect r)
         const char *eol = crlf ? "CRLF" : "LF";
         x -= uc_ui_text_w(eol);
         uc_ui_text(x, ty, eol, fg);
+        sitem(x, uc_ui_text_w(eol), SI_INFO, "End of Line");
         x -= 16;
     }
     x -= uc_ui_text_w("UTF-8");
     uc_ui_text(x, ty, "UTF-8", fg);
+    sitem(x, uc_ui_text_w("UTF-8"), SI_INFO, "Encoding");
     x -= 16;
     if (d) {
         uc_scpy(buf, uc_doc_spaces(d) ? "Spaces: " : "Tab Size: ", sizeof buf);
@@ -1569,6 +1825,7 @@ void uc_status_draw(UcRect r)
         uc_scat(buf, num, sizeof buf);
         x -= uc_ui_text_w(buf);
         uc_ui_text(x, ty, buf, fg);
+        sitem(x, uc_ui_text_w(buf), SI_INFO, "Indentation");
         x -= 16;
         uc_scpy(buf, "Ln ", sizeof buf);
         uc_itoa(num, uc_line_of(d, d->cur[d->ncur-1].caret) + 1);
@@ -1584,6 +1841,7 @@ void uc_status_draw(UcRect r)
         }
         x -= uc_ui_text_w(buf);
         uc_ui_text(x, ty, buf, fg);
+        sitem(x, uc_ui_text_w(buf), SI_POSITION, "Cursor Position");
     }
     right_edge = x - 10;
 
@@ -1593,7 +1851,19 @@ void uc_status_draw(UcRect r)
     if (UC.ws_dir[0]) { uc_scat(buf, "\\", sizeof buf); uc_scat(buf, UC.ws_dir, sizeof buf); }
     fb_set_clip(r.x, r.y, right_edge > r.x ? right_edge - r.x : 0, r.h);
     uc_ui_text(x, ty, buf, fg);
+    sitem(x, uc_ui_text_w(buf), SI_FOLDER, "Workspace Folder");
     x += uc_ui_text_w(buf) + 16;
+
+    /* The branch (UCD-31), left of the problem counts and right of the folder,
+     * which is where VS Code puts it - and only when there IS one, since a
+     * blank slot where a branch goes reads as "no branch" rather than as "not
+     * a repository". */
+    if (uc_scm_repo() && uc_scm_branch_name()[0]) {
+        uc_scpy(buf, uc_scm_branch_name(), sizeof buf);
+        uc_ui_text(x, ty, buf, fg);
+        sitem(x, uc_ui_text_w(buf), SI_BRANCH, "Source Control Branch");
+        x += uc_ui_text_w(buf) + 16;
+    }
 
     /* The counts carry their SEVERITY's colour once they are non-zero (UCD-23).
      * A red 3 is read without being looked at; a "E 3" in the status bar's own
@@ -1603,7 +1873,7 @@ void uc_status_draw(UcRect r)
     {
         int ne = uc_problems_count(UC_SEV_ERROR);
         int nw = uc_problems_count(UC_SEV_WARN);
-        g_status_ew_x = x;
+        int ew_x = x;
         uc_itoa(num, ne);
         uc_scpy(buf, "E ", sizeof buf);
         uc_scat(buf, num, sizeof buf);
@@ -1615,26 +1885,79 @@ void uc_status_draw(UcRect r)
         uc_scat(buf, num, sizeof buf);
         uc_ui_text(x, ty, buf, nw ? uc_col(UC_C_WARN_FG) : fg);
         x += uc_ui_text_w(buf) + 16;
-        g_status_ew_end = x;
+        sitem(ew_x, x - 16 - ew_x, SI_PROBLEMS, "Problems");
     }
 
     if (uc_status_msg_get()[0]) uc_ui_text(x, ty, uc_status_msg_get(), fg);
     fb_reset_clip();
+
+    sitem_sort();
+    if (g_status_focus >= g_nsitem) g_status_focus = g_nsitem ? g_nsitem - 1 : 0;
+    /* The ring goes on LAST and outside the clip, or the left-hand clip that
+     * keeps a long message off "Ln 1, Col 1" would also cut the ring in half
+     * for every item to the right of it. */
+    if (UC.focus == UC_F_STATUS && g_nsitem) {
+        UcStatusItem *s = &g_sitem[g_status_focus];
+        focus_ring(s->x - 3, r.y + 1, s->w + 6, r.h - 2, bg);
+    }
+}
+
+/* Left/Right walk the items, Enter activates one, Escape returns to the
+ * editor. Items that are purely informational are still walked - a screen
+ * reader user is entitled to hear the encoding, and skipping them would make
+ * the keyboard order disagree with what is on screen. */
+int uc_status_key(int key, int mods)
+{
+    (void)mods;
+    if (!g_nsitem) return 0;
+    switch (key) {
+    case UI_KEY_LEFT:
+        g_status_focus = g_status_focus > 0 ? g_status_focus - 1 : g_nsitem - 1;
+        return 1;
+    case UI_KEY_RIGHT:
+        g_status_focus = g_status_focus < g_nsitem - 1 ? g_status_focus + 1 : 0;
+        return 1;
+    case UI_KEY_HOME: g_status_focus = 0;             return 1;
+    case UI_KEY_END:  g_status_focus = g_nsitem - 1;  return 1;
+    case UI_KEY_ESC:  uc_focus(UC_F_EDITOR);          return 1;
+    case UI_KEY_ENTER:
+    case ' ':
+        sitem_activate(g_status_focus);
+        return 1;
+    default: break;
+    }
+    return 0;
+}
+
+/* The name of whatever the status bar has focused, for UCD-37b. "" when the
+ * bar is not focused, so a caller cannot announce a selection that is not
+ * being shown. */
+const char *uc_status_focus_name(void)
+{
+    if (UC.focus != UC_F_STATUS || !g_nsitem) return "";
+    return g_sitem[g_status_focus].name;
 }
 
 int uc_status_event(UcRect r, const unoui_event *e)
 {
+    int i;
+    (void)r;
     if (e->kind != UI_EV_MOUSE_DOWN) return 0;
-    /* the right-hand items are click targets, exactly as they are in VS Code */
-    if (e->x > r.x + r.w - 90) uc_quick_open(UC_Q_LANG);
-    else if (e->x > r.x + r.w - 320) uc_quick_open(UC_Q_LINE);
-    /* The counts, BEFORE the folder-name band: they sit inside it, so testing
-     * the band first sent every click on "E 3" to the Explorer - the one place
-     * a user clicking an error count is definitely not trying to go. */
-    else if (e->x >= g_status_ew_x && e->x < g_status_ew_end)
-        uc_toggle_panel(UC_PANEL_PROBLEMS);
-    else if (e->x < r.x + 200) uc_toggle_sidebar(UC_VIEW_EXPLORER);
-    else uc_toggle_panel(UC_PANEL_PROBLEMS);
+    /* Against the recorded rectangles rather than against remembered x-ranges.
+     * The chain this replaces had to test the problem counts BEFORE the folder
+     * band because the two overlapped, and getting that order wrong - which it
+     * once was - sent every click on "E 3" to the Explorer. Real rectangles do
+     * not overlap, so there is no order to get wrong. */
+    for (i = 0; i < g_nsitem; i++) {
+        if (e->x < g_sitem[i].x || e->x >= g_sitem[i].x + g_sitem[i].w) continue;
+        uc_focus(UC_F_STATUS);        /* a click focuses what it hit */
+        g_status_focus = i;
+        sitem_activate(i);
+        return 1;
+    }
+    /* Bare bar: focus it and leave the selection where it was, so a click on
+     * the empty stretch is a way IN rather than a way to lose your place. */
+    uc_focus(UC_F_STATUS);
     return 1;
 }
 

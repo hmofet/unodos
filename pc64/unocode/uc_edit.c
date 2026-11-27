@@ -28,6 +28,7 @@
  * ======================================================================== */
 #include "unocode.h"
 #include "uc_lsp.h"
+#include "uc_scm.h"
 
 /* ---- metrics ---------------------------------------------------------------- */
 static int g_mono = -1, g_px = 14, g_cw = 8, g_lh = 16, g_asc = 12;
@@ -41,7 +42,16 @@ int uc_ui_h(void)      { return g_uih; }
 
 void uc_metrics_init(void)
 {
+    const char *aa = uc_cfg_str("editor.fontAntialiasing");
+
     g_mono = pc64_shell_font_mono();
+    /* "auto" is a real value, not a missing one: it means leave the platform's
+     * own choice alone.  Only an explicit setting overrides it, which is what
+     * keeps this from quietly changing how the OS renders text when the core
+     * is vendored back into it. */
+    if (uc_ieq(aa, "grayscale")) uno_font_set_subpixel(0);
+    else if (uc_ieq(aa, "subpixel")) uno_font_set_subpixel(1);
+
     g_px = uc_cfg_int("editor.fontSize");
     if (g_px < 8) g_px = 8;
     if (g_px > 40) g_px = 40;
@@ -372,6 +382,25 @@ static void squiggle(int x, int y, int w, fb_px col)   /* like fb_hline */
     }
 }
 
+/* "scm.diffDecorations" is VS Code's setting and VS Code's four values, so
+ * "gutter" and "overview" are each ON under both their own name and "all".
+ * The two callers ask for the half they draw. */
+static int scm_deco_has(const char *what)
+{
+    const char *v = uc_cfg_str("scm.diffDecorations");
+    return !strcmp(v, "all") || !strcmp(v, what);
+}
+
+/* A wedge sitting ON the top edge of a line and narrowing downward.  The
+ * deletion it marks happened at that seam - between this line and the one
+ * above - so the mark points at the seam rather than filling the line, which
+ * is the line that SURVIVED and has nothing wrong with it. */
+static void draw_scm_deleted(int x, int y, fb_px col)
+{
+    int i;
+    for (i = 0; i < 3; i++) fb_fill_rect(x + i, y + i, 7 - 2 * i, 1, col);
+}
+
 static void draw_minimap(UcRect m, UcDoc *d, int first_row, int rows)
 {
     int nl = uc_line_count(d), i, step, y, shown;
@@ -431,6 +460,37 @@ static void draw_minimap(UcRect m, UcDoc *d, int first_row, int rows)
         }
     }
 
+    /* The change marks (UCD-29), on the RIGHT edge - the left one is the
+     * problems', and two kinds of mark sharing an edge is two kinds of mark
+     * that cannot be told apart at two pixels tall.
+     *
+     * Over the LINES here rather than over a short list, because unlike
+     * problems there is no list: the diff is one byte per line and walking it
+     * is the cheapest form the answer comes in.  Compressed rows keep the
+     * strongest mark, so a modified line inside a block of additions is not
+     * lost to whichever line the sampling happened to land on. */
+    if (scm_deco_has("overview")) {
+        int n = 0, i3, last_y = -1, last_rank = 0;
+        const unsigned char *f = uc_scm_flags(d, &n);
+        for (i3 = 0; f && i3 < n; i3++) {
+            int my, rank;
+            if (!f[i3]) continue;
+            my = m.y + (i3 / step) * 2;
+            if (my < m.y || my >= m.y + m.h) continue;
+            rank = (f[i3] & UC_DIFF_DELETED)  ? 3 :
+                   (f[i3] & UC_DIFF_MODIFIED) ? 2 : 1;
+            /* Rows are shared once the file is longer than the minimap, and
+             * whichever line lands last would otherwise win.  A removal is
+             * the thing you least want to miss, so the strongest mark on a
+             * shared row is the one that stays. */
+            if (my == last_y && rank <= last_rank) continue;
+            fb_fill_rect(m.x + m.w - 4, my, 4, 2,
+                         uc_col(rank == 3 ? UC_C_GUTTER_DELETED :
+                                rank == 2 ? UC_C_GUTTER_MODIFIED
+                                          : UC_C_GUTTER_ADDED));
+            last_y = my; last_rank = rank;
+        }
+    }
 }
 
 static void draw_vscroll(UcRect b, UcDoc *d, int first_row, int rows)
@@ -483,10 +543,15 @@ void uc_edit_draw(UcRect r, UcDoc *d, int focused)
     int rows, i, ts, caret_line, caret_vcol, blink;
     fb_px bg = uc_col(UC_C_EDITOR_BG);
     static short scopes[UC_HL_MAXLINE];
-    int show_ws = 0, guides, ruler;
+    int show_ws = 0, guides, ruler, scm_n = 0;
+    const unsigned char *scm = 0;
     const char *wsmode;
 
     sc_check();
+    /* The diff view is a MODE on this editor (UCD-30), so the fork is here
+     * rather than at the caller: everything that paints an editor - both
+     * groups, the headless shot - gets it without knowing about it. */
+    if (d && d->diff_view) { uc_dv_draw(r, d, focused); return; }
     fb_fill_rect(r.x, r.y, r.w, r.h, bg);
     if (!d) {
         /* an empty editor group: VS Code shows its keyboard cheat sheet here */
@@ -513,6 +578,9 @@ void uc_edit_draw(UcRect r, UcDoc *d, int focused)
     show_ws = strcmp(wsmode, "none") != 0;
     guides = uc_cfg_bool("editor.renderIndentGuides");
     ruler = uc_cfg_int("editor.rulers");
+    /* Once, not per line: the setting lookup is a string compare against the
+     * schema, and finding the document's diff is a search by path. */
+    if (scm_deco_has("gutter")) scm = uc_scm_flags(d, &scm_n);
 
     /* the ruler sits under the text */
     if (ruler > 0) {
@@ -549,11 +617,17 @@ void uc_edit_draw(UcRect r, UcDoc *d, int focused)
                     num, line == caret_line ? uc_col(UC_C_LINENO_ACTIVE)
                                             : uc_col(UC_C_LINENO), 0);
         }
-        {
-            int ch = uc_line_changed(d, line);
-            if (ch) fb_fill_rect(L.gutter.x + L.gutter.w - 5, y, 3, g_lh,
-                                 ch == 2 ? uc_col(UC_C_GUTTER_ADDED)
-                                         : uc_col(UC_C_GUTTER_MODIFIED));
+        /* The change marks (UCD-29).  A bar down the line for what is there
+         * and different, a wedge on the seam for what is not there any more. */
+        if (scm && line < scm_n) {
+            int ch = scm[line];
+            if (ch & (UC_DIFF_ADDED | UC_DIFF_MODIFIED))
+                fb_fill_rect(L.gutter.x + L.gutter.w - 5, y, 3, g_lh,
+                             (ch & UC_DIFF_ADDED) ? uc_col(UC_C_GUTTER_ADDED)
+                                                  : uc_col(UC_C_GUTTER_MODIFIED));
+            if (ch & UC_DIFF_DELETED)
+                draw_scm_deleted(L.gutter.x + L.gutter.w - 7, y,
+                                 uc_col(UC_C_GUTTER_DELETED));
         }
 
         draw_hscroll_clip(L.text);
@@ -771,6 +845,7 @@ int uc_edit_event(UcRect r, UcDoc *d, const unoui_event *e)
 {
     EdLayout L;
     if (!d) return 0;
+    if (d->diff_view) return uc_dv_event(r, d, e);
     L = ed_layout(r, d);
     if (e->kind == UI_EV_WHEEL) {
         d->scroll_line += e->wheel * 3;

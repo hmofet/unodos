@@ -21,7 +21,9 @@
  * ======================================================================== */
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "unocode.h"
+#include "uc_diff.h"
 
 static int fails, checks;
 
@@ -185,6 +187,31 @@ static void test_rx(void)
     }
     uc_rx_free(rx);
 
+    /* ---- the step budget: an undecided search is not "no match" ----------
+     * (a, then a+ nested) against a long run of a with no b is the classic
+     * catastrophic backtrack. uc_rx_exec folds the give-up into 0, which a
+     * grammar wants; uc_rx_exec_ex says UC_RX_GAVEUP, which a search tool
+     * must show rather than report "not found". */
+    rx = uc_rx_compile("(a+)+b", 0, err, sizeof err);
+    {   const char *s40 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        checks++;
+        if (!rx || uc_rx_exec_ex(rx, s40, 40, 0, 1, caps) != UC_RX_GAVEUP) {
+            fails++; printf("  FAIL  a catastrophic pattern gives up (exec_ex)\n");
+        }
+        checks++;
+        if (!rx || uc_rx_exec(rx, s40, 40, 0, 1, caps) != 0) {
+            fails++; printf("  FAIL  ...and is plain no-match through exec\n");
+        }
+        checks++;
+        if (!rx || uc_rx_exec_ex(rx, "aab", 3, 0, 1, caps) != 1 || caps[0] != 0 || caps[1] != 3) {
+            fails++; printf("  FAIL  exec_ex still matches what it can decide\n");
+        }
+        checks++;
+        if (!rx || uc_rx_exec_ex(rx, "xyz", 3, 0, 1, caps) != 0) {
+            fails++; printf("  FAIL  exec_ex no match is 0\n");
+        } }
+    uc_rx_free(rx);
+
     /* ---- lookaround (UCD-28) ---------------------------------------------
      * These four were refused outright until UCD-28. They are not a corner of
      * the syntax: lookahead appears in 49% of the patterns in Microsoft's
@@ -325,10 +352,319 @@ static void test_rx(void)
     } else { fails++; printf("  FAIL  (a+)+b did not compile\n"); }
 }
 
+
+/* ---- the line diff (UCD-29) ------------------------------------------------
+ *
+ * The gutter's whole claim rests on this, and a diff is the classic piece of
+ * code that is easy to write plausibly and hard to write correctly: the
+ * failures are not crashes, they are marks in the wrong place, which look
+ * like a rendering problem three files away.  So every case here is stated as
+ * the STRING the gutter should paint - one character per line, '.' for clean,
+ * 'M' modified, 'A' added, 'D' deletions hanging above - and compared whole.
+ */
+static void diff_case(const char *a, const char *b, const char *want)
+{
+    unsigned char f[64];
+    char got[65];
+    int n = uc_diff_nlines(b, (int)strlen(b)), i;
+    checks++;
+    if (n > 64) { fails++; printf("  FAIL  diff case too long\n"); return; }
+    if (!uc_diff_lines(a, (int)strlen(a), b, (int)strlen(b), f, n, 0, 0)) {
+        fails++; printf("  FAIL  diff refused: %s\n", want);
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        got[i] = (f[i] & UC_DIFF_MODIFIED) ? 'M' :
+                 (f[i] & UC_DIFF_ADDED)    ? 'A' : '.';
+        if (f[i] & UC_DIFF_DELETED) got[i] = (got[i] == '.') ? 'D' : 'X';
+    }
+    got[n] = 0;
+    if (strcmp(got, want)) {
+        fails++;
+        printf("  FAIL  diff: wanted %s, got %s\n", want, got);
+    }
+}
+
+static void test_diff(void)
+{
+    /* 1000 lines of "other %d\n" is 9,890 bytes - a byte per line more than
+     * "line %d\n", which is the kind of arithmetic that is wrong in silence
+     * until _FORTIFY aborts the process with the buffered output still
+     * unflushed, so nothing at all prints and every earlier test looks like
+     * the suspect. */
+    char big[11000], big2[11000];
+    unsigned char flags[1100];
+    int i, add = 0, rem = 0, at;
+
+    printf("diff:\n");
+
+    /* the shapes the gutter is for */
+    diff_case("a\nb\nc\n", "a\nb\nc\n",        "....");
+    diff_case("a\nb\nc\n", "a\nB\nc\n",        ".M..");
+    diff_case("a\nb\nc\n", "a\nb\nX\nc\n",     "..A..");
+    diff_case("a\nb\nc\n", "a\nc\n",           ".D.");
+    diff_case("",          "a\n",              "A.");
+
+    /* THE BUG THIS TASK EXISTS TO FIX.  One line inserted near the top used
+     * to mark every line below it, because the old check compared line N with
+     * line N of the snapshot.  A real diff marks exactly the new line. */
+    diff_case("a\nb\nc\nd\ne\nf\n", "a\nX\nb\nc\nd\ne\nf\n", ".A......");
+
+    /* A deletion likewise must not smear.  The mark hangs on the line that
+     * moved up into the gap. */
+    diff_case("a\nb\nc\nd\ne\n", "a\nb\nd\ne\n", "..D..");
+
+    /* An edit is a deletion against an insertion, and has to be recognised as
+     * ONE thing.  Two lines replaced by two are two modified lines - not two
+     * additions under a deletion marker. */
+    diff_case("a\nb\nc\nd\n", "a\nX\nY\nd\n", ".MM..");
+    /* Three replaced by one: one modified line, and the two surplus deletions
+     * hang above the line that follows. */
+    diff_case("a\nb\nc\nd\ne\n", "a\nX\ne\n", ".MD.");
+    /* One replaced by three: one modified and two added. */
+    diff_case("a\nb\nc\n", "a\nX\nY\nZ\nc\n", ".MAA..");
+
+    /* Changes at the very edges, where the prefix/suffix trim has nothing to
+     * bite on. */
+    diff_case("a\nb\n", "X\nb\n",   "M..");
+    diff_case("a\nb\n", "a\nX\n",   ".M.");
+    diff_case("a\nb\n", "a\nb\nX\n", "..A.");
+    /* Cut off the end there is nowhere below to hang the mark, so it goes on
+     * the last line rather than nowhere. */
+    diff_case("a\nb\nc\n", "a\n",   ".D");
+
+    /* Moved text: a line diff sees a deletion where the line was and an
+     * addition where it went, which is all it should claim to see. */
+    diff_case("x\na\nb\nc\n", "a\nb\nc\nx\n", "D..A.");
+
+    /* A file with no trailing newline against one that has it: the empty last
+     * line is the difference and it is the only line marked. */
+    diff_case("a\nb", "a\nb\n", "..A");
+
+    /* CRLF.  git hands the blob back raw, so a CRLF repository's baseline has
+     * a '\r' on every line while the buffer does not.  If those are compared
+     * byte for byte the whole file reads as modified. */
+    diff_case("a\r\nb\r\nc\r\n", "a\nb\nc\n", "....");
+    diff_case("a\r\nb\r\nc\r\n", "a\nB\nc\n", ".M..");
+
+    /* Nothing in common at all, and the same number of lines: three deletions
+     * pair off against three insertions, so this is three modified lines and
+     * not a deletion marker anywhere. */
+    diff_case("a\nb\nc", "x\ny\nz", "MMM");
+
+    /* Counted the way `git diff --numstat` counts: a modified line is one
+     * added and one removed. */
+    checks++;
+    if (!uc_diff_lines("a\nb\nc\n", 6, "a\nX\nY\nc\n", 8, flags, 5, &add, &rem) ||
+        add != 2 || rem != 1) {
+        fails++;
+        printf("  FAIL  numstat: wanted +2 -1, got +%d -%d\n", add, rem);
+    }
+
+    /* The empty cases, which is where an off-by-one lives if there is one. */
+    diff_case("",   "",   ".");
+    diff_case("a",  "a",  ".");
+    diff_case("a",  "",   "M");
+    diff_case("",   "a",  "M");
+
+    /* Scale, and the shape that used to need O(D^2) memory: a thousand lines
+     * with one changed in the middle, then a thousand lines with NOTHING in
+     * common, which is the worst case the linear-space refinement exists for.
+     * Both have to finish; the second must not be marked as anything less
+     * than wholesale. */
+    big[0] = 0;
+    for (i = 0; i < 1000; i++) {
+        int n = (int)strlen(big);
+        sprintf(big + n, "line %d\n", i);
+    }
+    strcpy(big2, big);
+    at = (int)(strstr(big2, "line 500\n") - big2);
+    memcpy(big2 + at, "LINE 500\n", 9);
+    checks++;
+    if (!uc_diff_lines(big, (int)strlen(big), big2, (int)strlen(big2),
+                       flags, 1001, &add, &rem) ||
+        add != 1 || rem != 1 || !(flags[500] & UC_DIFF_MODIFIED)) {
+        fails++;
+        printf("  FAIL  1000 lines, one changed: +%d -%d flag %d\n",
+               add, rem, flags[500]);
+    } else {
+        printf("  ok    1000 lines, one changed in the middle\n");
+    }
+
+    big2[0] = 0;
+    for (i = 0; i < 1000; i++) {
+        int n = (int)strlen(big2);
+        sprintf(big2 + n, "other %d\n", i);
+    }
+    checks++;
+    if (!uc_diff_lines(big, (int)strlen(big), big2, (int)strlen(big2),
+                       flags, 1001, &add, &rem) || add != 1000 || rem != 1000) {
+        fails++;
+        printf("  FAIL  1000 lines, nothing in common: +%d -%d\n", add, rem);
+    } else {
+        printf("  ok    1000 lines with nothing in common, in linear space\n");
+    }
+
+    /* A capacity SMALLER than the file must not be written past.  The gutter
+     * sizes its array from uc_line_count() and the two counts have to agree,
+     * but a diff that trusts that is a buffer overrun waiting for the day
+     * they do not. */
+    memset(flags, 0xEE, sizeof flags);
+    checks++;
+    if (!uc_diff_lines("a\nb\nc\nd\n", 8, "X\nY\nZ\nW\n", 8, flags, 2, 0, 0)) {
+        fails++; printf("  FAIL  diff refused a short capacity\n");
+    } else if (flags[2] != 0xEE) {
+        fails++; printf("  FAIL  diff wrote past the capacity it was given\n");
+    }
+
+    uc_diff_free_scratch();
+}
+
+/* ---- hunks (UCD-30) --------------------------------------------------------
+ *
+ * The same edit script the gutter reads, grouped into the runs a diff view
+ * shows and "stage this hunk" acts on.  Stated as "a0,an b0,bn" per hunk so a
+ * wrong boundary is visible rather than merely a wrong count. */
+static void hunk_case(const char *a, const char *b, const char *want)
+{
+    UcDiffHunk h[16];
+    char got[160];
+    int n = uc_diff_hunks(a, (int)strlen(a), b, (int)strlen(b), h, 16), i, at = 0;
+    checks++;
+    if (n < 0) { fails++; printf("  FAIL  hunks refused: %s\n", want); return; }
+    got[0] = 0;
+    for (i = 0; i < n && i < 16; i++)
+        at += sprintf(got + at, "%s%d,%d %d,%d", i ? " | " : "",
+                      h[i].a0, h[i].an, h[i].b0, h[i].bn);
+    if (strcmp(got, want)) {
+        fails++;
+        printf("  FAIL  hunks: wanted [%s], got [%s]\n", want, got);
+    }
+}
+
+static void test_hunks(void)
+{
+    UcDiffHunk h[4];
+    int n;
+    printf("hunks:\n");
+
+    hunk_case("a\nb\nc\n", "a\nb\nc\n", "");
+    /* one line replaced: one baseline line became one current line */
+    hunk_case("a\nb\nc\n", "a\nB\nc\n", "1,1 1,1");
+    /* a pure insertion takes no baseline lines */
+    hunk_case("a\nb\nc\n", "a\nX\nb\nc\n", "1,0 1,1");
+    /* a pure deletion produces no current lines */
+    hunk_case("a\nb\nc\n", "a\nc\n", "1,1 1,0");
+    /* two separate runs stay two hunks, and are NOT merged for being close -
+     * the granularity offered for staging is the granularity of the change */
+    hunk_case("a\nb\nc\nd\ne\n", "a\nB\nc\nD\ne\n", "1,1 1,1 | 3,1 3,1");
+    /* a deletion sitting against an insertion is ONE hunk, which is what
+     * `git apply` wants under one @@ header - not a deletion hunk followed by
+     * an insertion hunk that would each need their own patch */
+    hunk_case("a\nb\nc\nd\n", "a\nX\nY\nd\n", "1,2 1,2");
+    /* changes at the very edges */
+    hunk_case("a\nb\n", "X\nb\n", "0,1 0,1");
+    hunk_case("a\nb\nc\n", "a\n", "1,2 1,0");
+
+    /* The count is the TRUE count even when it will not fit, so a caller can
+     * tell "four hunks" from "four and I ran out of room". */
+    n = uc_diff_hunks("a\nb\nc\nd\ne\nf\ng\nh\ni\n", 18,
+                      "A\nb\nC\nd\nE\nf\nG\nh\nI\n", 18, h, 2);
+    checks++;
+    if (n != 5) { fails++; printf("  FAIL  hunk count with cap 2: got %d, want 5\n", n); }
+    else printf("  ok    the count is the real count, not the capacity\n");
+
+    /* -1 is "could not diff", which is not 0 ("no changes") - a caller that
+     * conflates them draws a clean file for a file it failed to read. */
+    checks++;
+    if (uc_diff_hunks("a\n", 2, 0, 0, h, 4) != -1) {
+        fails++; printf("  FAIL  a refused diff did not answer -1\n");
+    }
+    uc_diff_free_scratch();
+}
+
+/* ---- the request-body appenders (UCD-57) ---------------------------------
+ * uc_http.c reaches the network, but these four are pure string work and are
+ * what every AI request is built out of.  They had no coverage, and the one
+ * that mattered was silently wrong.
+ *
+ * The stubs below exist only to satisfy the linker - nothing in this suite
+ * opens a socket - and their signatures are copied from core/uc_net.h rather
+ * than guessed, because a stub that merely COMPILES against a wrong prototype
+ * is undefined behaviour dressed as a test. */
+#include "uc_http.h"
+#include "uc_net.h"
+
+int  uc_net_resolve(const char *host, unsigned char ip[4])
+{ (void)host; (void)ip; return -1; }
+int  uc_net_resolve_begin(const char *host, unsigned char ip[4])
+{ (void)host; (void)ip; return -1; }
+int  uc_net_resolve_poll(unsigned char ip[4])          { (void)ip; return -1; }
+void uc_net_resolve_end(void)                          { }
+int  uc_net_open_error(void)                           { return 0; }
+const char *uc_net_error(uc_conn *c)                   { (void)c; return ""; }
+uc_conn *uc_tls_open(const unsigned char ip[4], unsigned short port,
+                     const char *sni)
+{ (void)ip; (void)port; (void)sni; return 0; }
+int  uc_tls_poll(uc_conn *c)                           { (void)c; return -1; }
+int  uc_tls_send(uc_conn *c, const void *d, int n)
+{ (void)c; (void)d; (void)n; return -1; }
+int  uc_tls_recv(uc_conn *c, void *b, int cap)
+{ (void)c; (void)b; (void)cap; return -1; }
+void uc_tls_free(uc_conn *c)                           { (void)c; }
+
+static void test_buf(void)
+{
+    char b[64];
+    int p = 0;
+
+    printf("\nrequest-body appenders\n");
+
+    /* THE BUG. A bare value here is not a smaller bug than a wrong value: it
+     * is a 400 from the server for every request the product ever sends. */
+    p = 0;
+    uc_buf_raw(b, &p, sizeof b, "{\"model\":");
+    uc_buf_json(b, &p, sizeof b, "claude-sonnet-5");
+    uc_buf_raw(b, &p, sizeof b, "}");
+    checks++;
+    if (strcmp(b, "{\"model\":\"claude-sonnet-5\"}")) {
+        fails++;
+        printf("  FAIL  uc_buf_json did not quote: %s\n", b);
+    } else printf("  ok    uc_buf_json quotes the value it escapes\n");
+
+    /* An embedded quote must be escaped INSIDE the delimiters, not close them. */
+    p = 0;
+    uc_buf_json(b, &p, sizeof b, "a\"b");
+    checks++;
+    if (strcmp(b, "\"a\\\"b\"")) {
+        fails++; printf("  FAIL  embedded quote: %s\n", b);
+    } else printf("  ok    an embedded quote is escaped, not a delimiter\n");
+
+    /* NULL is the empty string, and still a STRING - a bare nothing after a
+     * colon is the same malformed body by another route. */
+    p = 0;
+    uc_buf_json(b, &p, sizeof b, 0);
+    checks++;
+    if (strcmp(b, "\"\"")) {
+        fails++; printf("  FAIL  NULL did not become an empty string: %s\n", b);
+    } else printf("  ok    NULL is an empty JSON string\n");
+
+    /* The cursor is the length, and it never runs past cap. */
+    p = 0;
+    uc_buf_json(b, &p, 4, "abcdefghij");
+    checks++;
+    if (p > 4 || b[p] != 0) {
+        fails++; printf("  FAIL  overflowed its cap: p=%d\n", p);
+    } else printf("  ok    a value larger than the buffer is truncated in bounds\n");
+}
+
 int main(void)
 {
     test_json();
     test_rx();
+    test_diff();
+    test_hunks();
+    test_buf();
     printf("\n%d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

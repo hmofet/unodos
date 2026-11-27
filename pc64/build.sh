@@ -178,7 +178,7 @@ if [ "$1" != "legacy" ]; then
     # and harnesses say BROWSER_ENGINE=uw to mean "boot with the engine", and
     # because the flow painter remains the default.
     if [ "${BROWSER_ENGINE:-}" = "uw" ]; then UCF="$UCF -DUW_ENGINE"; fi
-    for f in pc64_fetch pc64_cookie pc64_cache webjs fb mac_compat pc64_libc pc64_io pc64_pci uno_devmgr pc64_math pc64_fs blkdev ahci nvme sdhci ide fat unostorage hid_kbd uno_binds i2c_hid xhci usbio usbboot usbmsc usbhid detachgate unovirt hv_svm hv_vmx unovdev unoamp_out unoamp_in unoamp_skin unoamp_vis unoamp_dsp unoamp_enc unoamp_mod unoamp_app unoamp_ui pc64_mtrr ax88179 rtl8152 iwlwifi rtwifi mrvlwifi wifi_wpa wifi_sae uefi_main bios_entry pc64_native pc64_uui pc64_uui_apps pc64_write pc64_files pc64_music pc64_clock pc64_media pc64_modload pc64_games js pc64_http pc64_font pc64_browser pc64_icons pc64_qoi pc64_pkg e1000 e1000e igb r8169 net netdisc tls tls_entropy tls_ca acpi_host installer snd_pcm snd_mus hdaudio ac97 unosecure unoscript unoscript_path pc64_accounts unoauto unoauto_compat unoauto_gate unoauto_probe unoauto_remote unoauto_serial unoauto_screen ed25519 unossh_wire unossh unossh_auth unossh_store unossh_cmd sshapp_ui unolog unovdev_pc hv_phases unovdev_net unovirt_mgr unostream unoterm unoxfer unoxfer_local unoxfer_scp unoxfer_http unoxfer_tftp unoxfer_job unoxfer_cmd xferapp_ui pc64_tasks; do
+    for f in pc64_fetch pc64_cookie pc64_cache webjs fb mac_compat pc64_libc pc64_io pc64_pci uno_devmgr pc64_math pc64_fs blkdev ahci nvme sdhci ide fat unostorage hid_kbd uno_binds i2c_hid xhci usbio usbboot usbmsc usbhid detachgate unovirt hv_svm hv_vmx unovdev unoamp_out unoamp_in unoamp_skin unoamp_vis unoamp_dsp unoamp_enc unoamp_mod unoamp_app unoamp_ui pc64_mtrr ax88179 rtl8152 iwlwifi rtwifi mrvlwifi wifi_wpa wifi_sae uefi_main bios_entry pc64_native pc64_uui pc64_uui_apps pc64_write pc64_files pc64_music pc64_clock pc64_media pc64_modload pc64_games js pc64_http pc64_font pc64_browser pc64_icons pc64_qoi pc64_pkg e1000 e1000e igb r8169 net netdisc tls tls_entropy tls_ca acpi_host installer snd_pcm snd_mus hdaudio ac97 unosecure unoscript unoscript_path pc64_accounts unoauto unoauto_compat unoauto_gate unoauto_probe unoauto_remote unoauto_serial unoauto_screen ed25519 unossh_wire unossh unossh_auth unossh_store unossh_cmd sshapp_ui unolog unovdev_pc hv_phases unovdev_net unovirt_mgr unostream unoterm unoxfer unoxfer_local unoxfer_scp unoxfer_http unoxfer_tftp unoxfer_job unoxfer_cmd xferapp_ui pc64_tasks pc64_filedlg; do
         pc "$CC" $UCF $DBGSAN -c -o "build/$f.o" "$f.c"; OBJS="$OBJS build/$f.o"
     done
     # unosched: the task tier - cooperative tasks on their own stacks, and the
@@ -203,6 +203,12 @@ if [ "$1" != "legacy" ]; then
     for f in uw_dom uw_html uw_css uw_style uw_layout; do
         pc "$CC" $UCF $DBGSAN -c -o "build/$f.o" "../unoweb/$f.c"; OBJS="$OBJS build/$f.o"
     done
+    # unorx: the system's regular-expression engine (../unorx/README.md). The
+    # engine is UnoCode's, vendored at unocode/uc_rx.c; the kernel compiles it
+    # ONCE here and UNOCODE.UNO imports it rather than carrying a copy. Vendored
+    # file: no sanitizer, same as quickjs and uACPI.
+    pc "$CC" $UCF -Iunocode -c -o build/uc_rx.o unocode/uc_rx.c; OBJS="$OBJS build/uc_rx.o"
+    pc "$CC" $UCF $DBGSAN -Iunocode -I../unorx -c -o build/uno_rx.o ../unorx/uno_rx.c; OBJS="$OBJS build/uno_rx.o"
     # quickjs: the vendored second JS engine behind js_run()'s dispatch (see
     # pc64/quickjs/VENDOR.md for the personality + layout pins - do not trim
     # them). Its OWN flag set: compat/ FIRST on the include path so the
@@ -504,9 +510,11 @@ if [ "$1" != "legacy" ]; then
     if [ "${UNO_UNOCODE:-1}" != "0" ]; then
         echo "[3c2] building UNOCODE.UNO (the editor)..."
         COBJ=""
-        for s in uc_main uc_util uc_json uc_rx uc_theme uc_cfg uc_lang uc_doc \
+        # uc_rx is NOT here: the kernel carries the engine (unorx) and the
+        # editor imports it, so the OS has one regex engine, not two.
+        for s in uc_main uc_util uc_json uc_theme uc_cfg uc_lang uc_doc \
                  uc_edit uc_view uc_cmd uc_term uc_ext uc_api uc_http uc_ai \
-                 uc_lsp; do
+                 uc_lsp uc_diff uc_dv uc_scm; do
             # -mno-stack-arg-probe: mingw calls ___chkstk_ms for any frame over
             # 4 KB, and a loadable module has nothing to link that against - it
             # surfaces as an unresolvable import at the kExports check, three
@@ -763,9 +771,35 @@ if [ "$1" != "legacy" ]; then
         }
         # CXXDEMO.UNO: the runtime's own gate (S-CXX in SPEC.md)
         cxx_module cxxdemo build/esp/APPS/CXXDEMO.UNO 1 apps/cxxdemo.cpp
+        # MAMMOTH.UNO: the large-file text editor, built from a Mammoth checkout
+        # named by MAMMOTH_SRC. Mammoth is a separate, private project: none of
+        # its source is in this tree, and a build without MAMMOTH_SRC simply has
+        # no Mammoth (docs/MAMMOTH-PORT-PLAN.md section 5). MAMTEST.UNO beside it
+        # runs Mammoth's own engine checks on this machine (S-MAM in SPEC.md).
+        if [ -n "${MAMMOTH_SRC:-}" ]; then
+            M="$MAMMOTH_SRC"
+            [ -f "$M/core/document.cpp" ] && [ -f "$M/unodos/app.cpp" ] || {
+                echo "FAIL: MAMMOTH_SRC=$M is not a Mammoth checkout with a UnoDOS front end" >&2; exit 1; }
+            echo "[3e] building MAMMOTH.UNO from $M ..."
+            MCORE=""
+            for f in source codec piecetree document search regex_format regex_unodos \
+                     textops diff bigops bigdiff csvtools markup platform_unodos; do
+                MCORE="$MCORE $M/core/$f.cpp"
+            done
+            MUI="$M/ui/editor_view.cpp $M/ui/syntax.cpp"
+            CXXF_PLAIN="$CXXF"
+            CXXF="$CXXF -I../unorx -Wno-unused-parameter -Wno-sign-compare"
+            cxx_module mammoth build/esp/APPS/MAMMOTH.UNO 1 $MCORE $MUI "$M/unodos/app.cpp"
+            cxx_module mamtest build/esp/APPS/MAMTEST.UNO 1 $MCORE \
+                "$M/unodos/test_core.cpp" "$M/unodos/test_tools.cpp" "$M/unodos/testapp.cpp"
+            CXXF="$CXXF_PLAIN"
+        else
+            rm -f build/esp/APPS/MAMMOTH.UNO build/esp/APPS/MAMTEST.UNO
+        fi
     else
         echo "[3e] UNO_CXX=0: no C++ modules in this build"
-        rm -f build/esp/APPS/CXXDEMO.UNO     # build/esp is incremental
+        rm -f build/esp/APPS/CXXDEMO.UNO build/esp/APPS/MAMMOTH.UNO build/esp/APPS/MAMTEST.UNO
+                                              # build/esp is incremental
     fi
     # FSHIM.UNO - the foreign-app shim TEMPLATE (pc64/UNOPKG.md).  It is the
     # one .UNO that is deliberately NOT in APPS\\: a template is not an app,

@@ -29,7 +29,7 @@ What still belongs to UnoDOS, and is edited here normally:
 | `unoui/`, `unojs/` | the toolkit and the JS engine. UnoCode is one consumer of each; the shell, every app, the Dreamcast port, unoweb and the browser are the others. Upstream consumes these from a pinned submodule of this repo, read-only |
 | `pc64/fb.c`, `pc64/pc64_font.c` | software rendering, same reason |
 | `pc64/unocode/tools/unocode_urc.py` | the device harness: twelve scenes driven through a booted UnoDOS under unoautomate. Upstream has no OS to boot, so it cannot have this |
-| `pc64/build.sh` step 3c2 | packaging the fourteen objects into `UNOCODE.UNO`, a unoui-class module |
+| `pc64/build.sh` step 3c2 | packaging the editor's objects into `UNOCODE.UNO`, a unoui-class module. Since 2026-11-27 `uc_rx.c` is NOT one of them: the kernel compiles that vendored file as the system regex engine (`unorx/README.md`) and the module imports its `uc_rx_*` names, so a sync that adds a `uc_*.c` file must add it to this list, and one that changes `uc_rx.h` changes a kernel export |
 | `pc64/docs_shots.py`, `docs/unocode.html` | the manual chapter and its nine figures |
 | `pc64/pc64_modload.c` (`kExports`) | which kernel symbols a module may reach. UnoCode consumes this list; it does not own it |
 

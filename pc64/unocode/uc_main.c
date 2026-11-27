@@ -33,6 +33,7 @@
  * ======================================================================== */
 #include "unocode.h"
 #include "uc_lsp.h"
+#include "uc_scm.h"
 #include "uno_uuiapp.h"
 #include "uno_appdesc.h"
 
@@ -226,6 +227,55 @@ void uc_focus(int what)
 {
     UC.focus = what;
     uc_ctx_refresh();
+}
+
+/* ---- moving focus between parts (UCD-37a) ---------------------------------
+ * F6 is the first thing a keyboard-only user reaches for, and it did not
+ * exist: every part was reachable only by its own command or by a click, and
+ * two parts - the activity bar and the status bar - were not reachable at all.
+ */
+
+/* The walk order IS the screen order, left to right and then down, so that
+ * "next" means what it looks like it means. */
+static const unsigned char kPartOrder[] = {
+    UC_F_ACTIVITY, UC_F_SIDEBAR, UC_F_EDITOR, UC_F_PANEL, UC_F_STATUS
+};
+
+static int part_visible(int part)
+{
+    switch (part) {
+    case UC_F_SIDEBAR: return UC.sidebar_visible;
+    case UC_F_PANEL:   return UC.panel_visible;
+    default:           return 1;    /* activity, editor and status are always up */
+    }
+}
+
+void uc_focus_next(int dir)
+{
+    int n = (int)(sizeof kPartOrder / sizeof kPartOrder[0]);
+    int at = 0, i, step;
+
+    for (i = 0; i < n; i++) if (kPartOrder[i] == UC.focus) { at = i; break; }
+    step = dir < 0 ? -1 : 1;
+    /* At most n hops, so a workbench with everything hidden still terminates
+     * rather than spinning looking for a part to land on. */
+    for (i = 0; i < n; i++) {
+        at = (at + step + n) % n;
+        if (part_visible(kPartOrder[at])) break;
+    }
+    uc_focus(kPartOrder[at]);
+    uc_repaint();
+}
+
+const char *uc_focus_part_name(void)
+{
+    switch (UC.focus) {
+    case UC_F_ACTIVITY: return "Activity Bar";
+    case UC_F_SIDEBAR:  return "Side Bar";
+    case UC_F_PANEL:    return "Panel";
+    case UC_F_STATUS:   return "Status Bar";
+    default:            return "Editor";
+    }
 }
 
 /* Ctrl+Shift+E and Ctrl+` are three-state, as they are in VS Code: show it,
@@ -430,6 +480,8 @@ static int route_key(int key, int mods)
     }
     if (UC.focus == UC_F_SIDEBAR && uc_sidebar_key(key, mods, 0)) return 1;
     if (UC.focus == UC_F_PANEL && uc_panel_key(key, mods, 0)) return 1;
+    if (UC.focus == UC_F_ACTIVITY && uc_activity_key(key, mods)) return 1;
+    if (UC.focus == UC_F_STATUS && uc_status_key(key, mods)) return 1;
     if (UC.focus == UC_F_EDITOR && d) {
         if (uc_edit_key(d, key, mods)) { uc_edit_reveal(UC.editor, d); return 1; }
     }
@@ -595,6 +647,7 @@ static void uc_closed(void)
     uc_ai_abort();
     uc_term_child_stop();      /* a build must not outlive the window */
     uc_lsp_shutdown_all();     /* nor a compiler holding a gigabyte     */
+    uc_scm_shutdown();         /* nor a git that is waiting on a lock    */
     uc_quick_close();
     uc_find_close();
     uc_suggest_close();
@@ -612,6 +665,7 @@ static void uc_frame(void)
     uc_search_tick();
     uc_term_tick();
     uc_lsp_tick();
+    uc_scm_tick();
     uc_hover_tick(uc_doc_active());
     /* Repaint on the CARET's cadence, not on the frame's: a blinking caret
      * needs two repaints a second, and asking for one every frame would keep
@@ -701,6 +755,20 @@ int uc_host_cursor_at(int x, int y)
     d = uc_doc_active();
     if (d && uc_edit_over_text(UC.editor, x, y)) return UC_CUR_TEXT;
     return UC_CUR_ARROW;
+}
+
+/* The window frame's colours.  titleBar.activeBackground and .activeForeground
+ * have been parsed out of every theme since uc_theme.c was written and, until
+ * a host existed that owned a real title bar, nothing ever painted with them -
+ * on pc64 the shell draws the frame and uses its own palette.  A hosted build
+ * hands them to the compositor instead, which is why a theme change recolours
+ * the OS caption and not just the canvas. */
+int uc_host_chrome(unsigned *bg, unsigned *fg)
+{
+    UcTheme *t = uc_theme_active();
+    if (bg) *bg = (unsigned)uc_col(UC_C_TITLE_BG);
+    if (fg) *fg = (unsigned)uc_col(UC_C_TITLE_FG);
+    return t && t->dark ? 1 : 0;
 }
 
 int uc_host_tab_count(void) { return uc_doc_count(); }

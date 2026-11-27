@@ -68,6 +68,8 @@ int uc_proc_read(uc_proc *p, char *buf, int cap)
 int uc_proc_write(uc_proc *p, const char *s, int n)
 { (void)p; (void)s; (void)n; return 0; }
 
+void uc_proc_close_stdin(uc_proc *p) { (void)p; }
+
 void uc_proc_resize(uc_proc *p, int cols, int rows)
 { (void)p; (void)cols; (void)rows; }
 

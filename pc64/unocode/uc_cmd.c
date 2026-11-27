@@ -32,6 +32,7 @@
  * ======================================================================== */
 #include "unocode.h"
 #include "uc_secret.h"
+#include "uc_scm.h"
 
 /* F-keys, above the UI_KEY_* range so the two spaces cannot collide.  The
  * shell hands the module an EFI SimpleTextIn scan code, where F1..F12 are
@@ -1173,6 +1174,12 @@ static void c_quickopen(void)  { uc_quick_open(UC_Q_FILE); }
 static void c_gotoline(void)   { uc_quick_open(UC_Q_LINE); }
 static void c_gotosymbol(void) { uc_quick_open(UC_Q_SYMBOL); }
 static void c_split(void)      { uc_group_split(); }
+/* F6 and Shift+F6 (UCD-37a).  The first thing a keyboard-only user reaches
+ * for, and until now the workbench had nothing bound to it - the activity bar
+ * and status bar could not be reached from the keyboard on any key. */
+static void c_focus_next_part(void) { uc_focus_next(1); }
+static void c_focus_prev_part(void) { uc_focus_next(-1); }
+
 static void c_focus_group1(void) { uc_group_focus(0); }
 static void c_focus_group2(void) { uc_group_focus(1); }
 static void c_unsplit(void)
@@ -1234,6 +1241,114 @@ static void c_wordwrap(void)
 {
     int on = strcmp(uc_cfg_str("editor.wordWrap"), "on") != 0;
     uc_cfg_set("editor.wordWrap", on ? "\"on\"" : "\"off\"");
+}
+/* Ask git again from nothing (UCD-29).  HEAD moves for reasons the editor
+ * never sees - a commit, a checkout, a rebase in the terminal next door - and
+ * until file watching lands (UCD-41) this command is what says so.
+ *
+ * It says WHICH BASELINE the marks mean, because that is the one thing the
+ * gutter cannot show: a bar looks identical whether it means "changed since
+ * the last commit" or "changed since the last save", and those are very
+ * different claims.  It is read BEFORE the invalidate, because after it the
+ * answer is "not yet known" until git has been asked again. */
+/* The diff view (UCD-30).  Opening it is a toggle on the active editor rather
+ * than a new tab, because the diff it shows is this file's and there is
+ * nothing else it could be showing. */
+static void c_scm_open_changes(void)
+{
+    UcDoc *d = uc_doc_active();
+    if (!d) return;
+    d->diff_view = (unsigned char)!d->diff_view;
+    d->dv_scroll = 0;
+    d->dv_sel = 0;
+    if (d->diff_view && !uc_scm_tracked(d))
+        uc_notify("No index copy of this file - showing changes since it was opened",
+                  UC_SEV_INFO);
+    uc_repaint();
+}
+static void c_scm_inline(void)
+{
+    int on = !uc_cfg_bool("diffEditor.renderSideBySide");
+    uc_cfg_set("diffEditor.renderSideBySide", on ? "true" : "false");
+    uc_repaint();
+}
+static void c_scm_next_change(void) { uc_dv_go(uc_doc_active(),  1); }
+static void c_scm_prev_change(void) { uc_dv_go(uc_doc_active(), -1); }
+static void c_scm_stage_hunk(void)
+{
+    UcDoc *d = uc_doc_active();
+    if (!d || !d->diff_view) { uc_notify("Open Changes first", UC_SEV_INFO); return; }
+    if (uc_dv_stage_hunk(d, d->dv_sel))
+        uc_notify("Staging that change...", UC_SEV_INFO);
+    else
+        uc_notify("That change could not be staged", UC_SEV_WARN);
+}
+static void c_scm_revert_hunk(void)
+{
+    UcDoc *d = uc_doc_active();
+    if (!d || !d->diff_view) { uc_notify("Open Changes first", UC_SEV_INFO); return; }
+    if (!uc_dv_revert_hunk(d, d->dv_sel))
+        uc_notify("That change could not be reverted", UC_SEV_WARN);
+}
+
+/* ---- the repository (UCD-31) ---------------------------------------------- */
+static void commit_done(const char *msg)
+{
+    /* Cancelling calls this with "" - the same code path hears every outcome,
+     * which is why an empty message must be a no-op and not an empty commit. */
+    if (!msg || !msg[0]) return;
+    uc_scm_commit(msg);
+}
+static void c_scm_commit(void)
+{
+    if (!uc_scm_repo()) { uc_notify("No git repository here", UC_SEV_WARN); return; }
+    uc_quick_input_c("Commit message", "", commit_done);
+}
+static void c_scm_stage(void)
+{
+    int staged = 0, i = uc_scm_sel_row(&staged);
+    if (i < 0) { uc_notify("Select a file in Source Control first", UC_SEV_INFO); return; }
+    uc_scm_stage_file(i);
+}
+static void c_scm_unstage(void)
+{
+    int staged = 0, i = uc_scm_sel_row(&staged);
+    if (i < 0) { uc_notify("Select a file in Source Control first", UC_SEV_INFO); return; }
+    uc_scm_unstage_file(i);
+}
+/* Saying so matters more here than elsewhere: a push that quietly does nothing
+ * is indistinguishable from a push that worked. */
+static void c_scm_push(void)
+{
+    if (!uc_scm_repo()) { uc_notify("No git repository here", UC_SEV_WARN); return; }
+    uc_notify("Pushing...", UC_SEV_INFO);
+    uc_scm_push();
+}
+static void c_scm_pull(void)
+{
+    if (!uc_scm_repo()) { uc_notify("No git repository here", UC_SEV_WARN); return; }
+    uc_notify("Pulling...", UC_SEV_INFO);
+    uc_scm_pull();
+}
+static void c_scm_status(void)
+{
+    UC.sidebar_visible = 1;
+    UC.view = UC_VIEW_SCM;
+    uc_scm_status_refresh();
+    uc_layout();
+    uc_repaint();
+}
+
+static void c_scm_refresh(void)
+{
+    UcDoc *d = uc_doc_active();
+    int tracked = d && uc_scm_tracked(d);
+    uc_scm_invalidate(0);
+    uc_notify(tracked
+              ? "Rechecking the open files against HEAD"
+              : "Rechecking - no commit for this file, so its marks are "
+                "against the last save",
+              UC_SEV_INFO);
 }
 static void c_next_editor(void)
 {
@@ -1420,6 +1535,8 @@ void uc_cmd_init(void)
     reg("workbench.action.replaceInFiles", "Edit", "Replace All in Files",
         uc_search_replace_all);
     reg("workbench.action.splitEditor", "View", "Split Editor", c_split);
+    reg("workbench.action.focusNextPart", "View", "Focus Next Part", c_focus_next_part);
+    reg("workbench.action.focusPreviousPart", "View", "Focus Previous Part", c_focus_prev_part);
     reg("workbench.action.focusFirstEditorGroup", "View", "Focus First Editor Group", c_focus_group1);
     reg("workbench.action.focusSecondEditorGroup", "View", "Focus Second Editor Group", c_focus_group2);
     reg("workbench.action.joinAllGroups", "View", "Join Editor Groups", c_unsplit);
@@ -1439,6 +1556,19 @@ void uc_cmd_init(void)
     reg("workbench.action.zoomReset", "View", "Reset Zoom", c_zoom_reset);
     reg("editor.action.toggleMinimap", "View", "Toggle Minimap", c_minimap);
     reg("editor.action.toggleWordWrap", "View", "Toggle Word Wrap", c_wordwrap);
+    reg("scm.refresh", "SCM", "Refresh Diff Decorations", c_scm_refresh);
+    reg("scm.openChanges", "SCM", "Open Changes", c_scm_open_changes);
+    reg("scm.toggleInlineView", "SCM", "Toggle Inline View", c_scm_inline);
+    reg("scm.nextChange", "SCM", "Next Change", c_scm_next_change);
+    reg("scm.previousChange", "SCM", "Previous Change", c_scm_prev_change);
+    reg("scm.stageHunk", "SCM", "Stage Selected Change", c_scm_stage_hunk);
+    reg("scm.revertHunk", "SCM", "Revert Selected Change", c_scm_revert_hunk);
+    reg("scm.showSourceControl", "SCM", "Show Source Control", c_scm_status);
+    reg("scm.stage", "SCM", "Stage File", c_scm_stage);
+    reg("scm.unstage", "SCM", "Unstage File", c_scm_unstage);
+    reg("scm.commit", "SCM", "Commit", c_scm_commit);
+    reg("scm.push", "SCM", "Push", c_scm_push);
+    reg("scm.pull", "SCM", "Pull", c_scm_pull);
 
     reg("workbench.action.selectTheme", "Preferences", "Color Theme", c_theme);
     reg("workbench.action.editor.changeLanguageMode", "Preferences", "Change Language Mode", c_langmode);
@@ -1470,6 +1600,14 @@ void uc_cmd_init(void)
     bind("ctrl+g", "workbench.action.gotoLine", 0);
     bind("ctrl+shift+o", "workbench.action.gotoSymbol", 0);
     bind("ctrl+\\", "workbench.action.splitEditor", 0);
+    bind("f6", "workbench.action.focusNextPart", 0);
+    /* VS Code puts this on Shift+F6, and we CANNOT: the module's key hook is
+     * uc_key_hook(uni, scan, ctrl) and a hosted build's function keys arrive
+     * through it carrying ctrl and nothing else, so a shift+f<n> binding would
+     * register, look right in the keymap, and never once fire. Ctrl+F6 is
+     * deliverable today. See AGENTS.md; widening that hook is an upstream ABI
+     * change to UnoUuiApp, not a keymap edit. */
+    bind("ctrl+f6", "workbench.action.focusPreviousPart", 0);
     bind("ctrl+1", "workbench.action.focusFirstEditorGroup", 0);
     bind("ctrl+2", "workbench.action.focusSecondEditorGroup", 0);
     bind("ctrl+z", "undo", "editorTextFocus");

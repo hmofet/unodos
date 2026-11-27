@@ -30,6 +30,9 @@
 #include "pc64_pkg.h"        /* unopkg: the two calls a foreign-app shim makes */
 #include "../unosched/uno_task.h"   /* tasks: exported below, reaped at unload */
 #include "uno_modfail.h"     /* recoverable module failure: the registry below */
+#include "../unorx/uno_rx.h"   /* unorx: exported below */
+#include "uno_filedlg.h"     /* file dialogs + clipboard: exported below */
+#include "unocode/uc_rx.h"    /* and the engine's own names */
 #include "pc64_fs.h"
 #include "uno_binds.h"    /* uno.bind_* / uno.pref_* exports */
 #include "fat.h"
@@ -478,6 +481,19 @@ static const struct { const char *name; void *addr; } kExports[] = {
     KX(uno_fs_replace), KX(uno_fs_remove), KX(uno_fs_free_bytes),
     KX(uno_fs_opendir), KX(uno_fs_readdir), KX(uno_fs_closedir),
     KX(uno_mem_free_bytes), KX(uno_mem_largest_free),
+    /* ---- unorx (../unorx/uno_rx.h): the one regex engine. The uno_rx_*
+     * names are the system's; the uc_rx_* names are the engine's own, which
+     * UNOCODE.UNO imports instead of carrying a second copy. */
+    KX(uno_rx_compile), KX(uno_rx_exec), KX(uno_rx_free), KX(uno_rx_ngroups),
+    KX(uc_rx_compile), KX(uc_rx_exec), KX(uc_rx_exec_ex), KX(uc_rx_free),
+    KX(uc_rx_ngroups), KX(uc_rx_ganchored),
+    /* UnoCode's editor.fontAntialiasing setting (synced 2026-11-27): the
+     * kernel has had the switch since the outline faces landed; the editor is
+     * the first module to ask for it. */
+    KX(uno_font_set_subpixel),
+    /* ---- shell services every document app needs (uno_filedlg.h): the
+     * shared Open / Save As dialogs and the system clipboard */
+    KX(uno_ui_file_open), KX(uno_ui_file_save), KX(uno_clip_set), KX(uno_clip_get),
 };
 #define NEXPORT ((int)(sizeof kExports / sizeof kExports[0]))
 
@@ -566,7 +582,9 @@ int uno_pc64_detached(void);                       /* uefi_main.c (M3) */
  * EfiLoaderCode allocation stays ours - and stays executable - after EBS;
  * a .bss array might sit in pages the firmware's image protection marked
  * NX).  try_detach() calls the reserve right before ExitBootServices. */
-#define MOD_ARENA_PAGES 1024u                      /* 4 MB (Studio-sized) */
+#define MOD_ARENA_PAGES 2048u                      /* 8 MB: UnoCode (1.6 MB) and a
+                                                      C++ module like Mammoth (0.9 MB)
+                                                      resident together, with room */
 static unsigned char *gModArena;
 static unsigned long  gModArenaUsed;
 
@@ -659,6 +677,17 @@ int uno_mod_owner(const void *addr)
     for (i = 0; i < MOD_REG_MAX; i++)
         if (gModReg[i].base && a >= gModReg[i].base && a < gModReg[i].end) return i;
     return -1;
+}
+
+/* "FILE.UNO" and the offset of `addr` in it, for a crash report (uno_debug.c):
+ * 1 if addr is inside a loaded module */
+int uno_mod_where(const void *addr, const char **file, unsigned long *off)
+{
+    int i = uno_mod_owner(addr);
+    if (i < 0) return 0;
+    if (file) *file = gModReg[i].file;
+    if (off) *off = (unsigned long)((const unsigned char *)addr - gModReg[i].base);
+    return 1;
 }
 
 int uno_mod_failed(const void *addr)

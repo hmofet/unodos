@@ -54,7 +54,17 @@
  * the match starts, and capped here at RX_MAXLOOK.  The sub-match borrows the
  * unused tail of the caller's backtrack stack rather than allocating.
  * ======================================================================== */
-#include "unocode.h"
+#include "uc_rx.h"          /* the whole of this file's interface: no UnoCode */
+#include <stdlib.h>
+#include <string.h>
+
+static void rx_scpy(char *d, const char *s, int cap)
+{
+    int i = 0;
+    if (cap <= 0) return;
+    while (s[i] && i < cap - 1) { d[i] = s[i]; i++; }
+    d[i] = 0;
+}
 
 enum {
     RXI_CHAR = 0, RXI_ANY, RXI_CLASS, RXI_SPLIT, RXI_JMP, RXI_SAVE,
@@ -139,7 +149,7 @@ static void rx_err(RxC *c, const char *m)
 {
     if (c->failed) return;
     c->failed = 1;
-    if (c->err && c->errcap > 0) uc_scpy(c->err, m, c->errcap);
+    if (c->err && c->errcap > 0) rx_scpy(c->err, m, c->errcap);
 }
 
 static int rx_emit(RxC *c, int op, int x, int y, int ch, int set)
@@ -972,6 +982,11 @@ static int rx_match_at(UcRx *rx, const char *s, int len, int start, int bolz,
 
 int uc_rx_exec(UcRx *rx, const char *s, int len, int from, int bol, int *caps)
 {
+    return uc_rx_exec_ex(rx, s, len, from, bol, caps) > 0;
+}
+
+int uc_rx_exec_ex(UcRx *rx, const char *s, int len, int from, int bol, int *caps)
+{
     static RxBt *bt;
     long budget = RX_MAXSTEPS;
     int at, bolz;
@@ -990,7 +1005,7 @@ int uc_rx_exec(UcRx *rx, const char *s, int len, int from, int bol, int *caps)
     for (at = from; at <= len; at++) {
         if (rx_match_at(rx, s, len, at, bolz, from, caps, bt, RX_MAXBT, &budget))
             return 1;
-        if (budget < 0) return 0;
+        if (budget < 0) return UC_RX_GAVEUP;    /* undecided, not "no match" */
     }
     return 0;
 }

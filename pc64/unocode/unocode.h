@@ -68,6 +68,7 @@ int   uno_font_draw_mono(int slot, int px, int style, int x, int y,
 int   uno_font_text_w_styled(int slot, int px, int style, const char *s);
 int   uno_font_height_px(int slot, int px);
 int   uno_font_baseline_px(int slot, int px);
+void  uno_font_set_subpixel(int on);   /* LCD subpixel AA; editor.fontAntialiasing */
 
 int   uno_fs_volumes(void);
 const char *uno_fs_volume_name(int vol);
@@ -171,35 +172,11 @@ UcJson     *uc_json_path(const UcJson *root, const char *dotted);
 int uc_json_esc(char *out, int cap, const char *s);
 
 /* ======================================================================== *
- * uc_rx.c - the regular-expression engine.
- *
- * Grammars are the reason this exists: a TextMate grammar is a tree of
- * regexes, and a syntax highlighter driven by hand-written scanners cannot be
- * EXTENDED by a file dropped on the disk, which is the whole point.  Find &
- * Replace gets regex mode for free.
- *
- * Backtracking matcher.  Supported: literals, `.`, character classes with
- * ranges and negation, the \w \W \d \D \s \S \b \B escapes, anchors, the
- * greedy and non-greedy quantifiers including {n,m}, alternation, capture and
- * non-capture groups.  NOT supported: backreferences and lookaround -
- * uc_rx_compile() reports those as errors rather than mis-matching silently.
+ * uc_rx.c - the regular-expression engine. Its API is uc_rx.h, a header of
+ * its own with no UnoCode types in it, so the engine can be compiled and used
+ * without the editor (UnoDOS carries it as a system service).
  * ======================================================================== */
-#define UC_RX_CAPS 10
-
-typedef struct UcRx UcRx;
-
-UcRx *uc_rx_compile(const char *pat, int icase, char *err, int errcap);
-void  uc_rx_free(UcRx *rx);
-/* Search s[from..len) for the leftmost match.  Returns 1 and fills
- * caps[0..2*UC_RX_CAPS) with start/end pairs (group 0 = the whole match, -1 =
- * a group that did not participate), or 0 for no match.  `bol` says whether
- * index `from` is a line start, so `^` behaves. */
-int   uc_rx_exec(UcRx *rx, const char *s, int len, int from, int bol, int *caps);
-int   uc_rx_ngroups(const UcRx *rx);
-/* 1 when the pattern contains \G, whose meaning depends on where the search
- * was told to start - so a cache of "where does this match" keyed on the
- * pattern alone is wrong for it. */
-int   uc_rx_ganchored(const UcRx *rx);
+#include "uc_rx.h"
 
 /* ======================================================================== *
  * uc_theme.c - colour themes.
@@ -487,6 +464,13 @@ typedef struct {
      * server's document version, and the cheap "has this changed since I last
      * looked" test for anything else that watches a buffer. */
     unsigned rev;
+    /* The diff view (UCD-30), which is a MODE on this editor rather than a
+     * second document - see uc_dv.c.  Its scroll is in aligned ROWS and not in
+     * lines, because a row can be a line of the baseline, a line of the buffer,
+     * or a gap on one side. */
+    unsigned char diff_view;
+    int   dv_scroll;
+    short dv_sel;             /* the hunk the actions act on                 */
 } UcDoc;
 
 int     uc_doc_count(void);
@@ -552,7 +536,9 @@ void    uc_doc_retokenize(UcDoc *d);     /* after a language change    */
  * Returns how many it wrote.  For tests and for anything that wants to reason
  * about colouring without being the painter. */
 int     uc_line_scopes(UcDoc *d, int line, short *out, int cap);   /* tokenizer state at line start */
-int     uc_line_changed(UcDoc *d, int line); /* 0 same, 1 modified, 2 added   */
+/* What changed since the last commit is uc_scm.h's question now (UCD-29).
+ * uc_line_changed() lived here and compared line N against line N of the local
+ * snapshot, which marks the whole file below any insertion. */
 
 /* editing - every one of these is undoable and multi-cursor aware */
 void    uc_insert(UcDoc *d, const char *s, int n);
@@ -602,6 +588,16 @@ typedef struct { int x, y, w, h; } UcRect;
 
 void uc_edit_draw(UcRect r, UcDoc *d, int focused);
 int  uc_edit_event(UcRect r, UcDoc *d, const unoui_event *e);
+
+/* The diff view (UCD-30).  uc_edit_draw/uc_edit_event hand over to these when
+ * d->diff_view is set; see uc_dv.c. */
+void uc_dv_draw(UcRect r, UcDoc *d, int focused);
+int  uc_dv_event(UcRect r, UcDoc *d, const unoui_event *e);
+int  uc_dv_hunks(UcDoc *d);
+int  uc_dv_rows(UcDoc *d);
+int  uc_dv_stage_hunk(UcDoc *d, int hunk);
+int  uc_dv_revert_hunk(UcDoc *d, int hunk);
+void uc_dv_go(UcDoc *d, int delta);
 int  uc_edit_key(UcDoc *d, int key, int mods);
 int  uc_edit_char(UcDoc *d, int ch);
 void uc_edit_reveal(UcRect r, UcDoc *d);
@@ -701,6 +697,10 @@ int  uc_tabs_event(UcRect r, const unoui_event *e);
 void uc_tabs_group_draw(UcRect r, int g);
 int  uc_tabs_group_event(UcRect r, const unoui_event *e, int g);
 void uc_breadcrumb_draw(UcRect r);
+/* Which changed file the Source Control panel is pointing at, and whether the
+ * row was a staged one (UCD-31).  -1 when nothing is selected. */
+int  uc_scm_sel_row(int *staged);
+
 void uc_status_draw(UcRect r);
 int  uc_status_event(UcRect r, const unoui_event *e);
 void uc_panel_draw(UcRect r);
@@ -995,7 +995,14 @@ typedef struct {
     unsigned long frame;
 } UcWorkbench;
 
-enum { UC_F_EDITOR = 0, UC_F_SIDEBAR, UC_F_PANEL };
+/* The focusable PARTS of the workbench, in the order F6 walks them, which is
+ * the order they appear on screen.  UC_F_EDITOR stays 0 because it is the
+ * resting place and everything that gives up focus returns here.
+ *
+ * The activity bar and the status bar were unreachable from the keyboard
+ * entirely until UCD-37a - they were drawn and clicked and nothing else. */
+enum { UC_F_EDITOR = 0, UC_F_SIDEBAR, UC_F_PANEL, UC_F_ACTIVITY, UC_F_STATUS,
+       UC_F_N };
 enum { UC_DRAG_NONE = 0, UC_DRAG_SIDEBAR, UC_DRAG_PANEL, UC_DRAG_TEXT,
        UC_DRAG_MINIMAP, UC_DRAG_VSCROLL, UC_DRAG_BOX };
 
@@ -1004,6 +1011,20 @@ extern UcWorkbench UC;
 void uc_layout(void);
 void uc_repaint(void);
 void uc_focus(int what);
+/* Move focus to the next (dir=+1) or previous (dir=-1) VISIBLE part, wrapping.
+ * A hidden side bar or panel is skipped rather than focused invisibly, which
+ * is the difference between F6 cycling and F6 appearing to do nothing. */
+void uc_focus_next(int dir);
+/* What has focus, as a name.  The accessibility work in UCD-37b needs exactly
+ * one place that can answer this, and a screen reader announcing "Side Bar"
+ * needs the same string the user would call it. */
+const char *uc_focus_part_name(void);
+/* Keys for the two parts that had no keyboard handling at all before UCD-37a.
+ * Same shape as uc_sidebar_key/uc_panel_key: 1 if the key was consumed. */
+int  uc_activity_key(int key, int mods);
+int  uc_status_key(int key, int mods);
+/* The focused status-bar item's name, or "" when the bar is not focused. */
+const char *uc_status_focus_name(void);
 void uc_open_folder(int vol, const char *dir);
 int  uc_path_join(char *out, int cap, const char *dir, const char *name);
 int  uc_read_file(int vol, const char *path, char **out, long *len);
@@ -1039,6 +1060,11 @@ int  uc_host_tab_count(void);
  * for an untitled editor, which has nowhere to be restored from. */
 int  uc_host_tab_info(int i, int *vol, char *dir, int dcap,
                       char *name, int ncap);
+/* What the OS should paint its window frame in: the active theme's
+ * titleBar.activeBackground / .activeForeground, and 1 if the theme is a dark
+ * one.  A host cannot read this for itself without taking UcTheme - and with
+ * it the whole of this header - into a file whose entire design is not to. */
+int  uc_host_chrome(unsigned *bg, unsigned *fg);
 int  uc_edit_over_text(UcRect r, int x, int y);   /* the I-beam region */
 
 /* small string helpers every file wants */
@@ -1050,13 +1076,6 @@ int  uc_ends_icase(const char *s, const char *suffix);
 void uc_upper(char *s);
 int  uc_itoa(char *out, long v);
 int  uc_is_word(int c);
-
-/* Format one open file as the assistant's system-context block (UCD-58).
- * Returns the length written; *truncated (may be 0) is set when the file did
- * not fit.  Pure string work, and it lives here rather than in uc_ai.c so the
- * host test can reach it - the same reason the rest of this file exists. */
-int  uc_ctx_file(char *out, int cap, const char *name, const char *text,
-                 int len, int *truncated);
 
 /* ---- UTF-8 (uc_util.c) -----------------------------------------------------
  * The document is a byte buffer holding UTF-8; these are how the rest of the

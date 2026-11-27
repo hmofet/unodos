@@ -35,6 +35,13 @@
 /* ---- the declared settings ------------------------------------------------ */
 static const UcSettingDef kDefs[] = {
 { "editor.fontSize", UC_T_INT, "14", 0, "Font size in pixels.", 8, 40 },
+/* NOT a VS Code key (see UNOCODE.md).  "auto" leaves whichever mode the
+ * platform chose for itself, because the right answer genuinely differs: pc64
+ * owns its panel and knows the subpixels are RGB-striped, while a desktop
+ * window can be on a rotated display, a pentile one, a projector or an RDP
+ * session, and guessing wrong there is precisely what colour fringing is. */
+{ "editor.fontAntialiasing", UC_T_ENUM, "auto", "auto|grayscale|subpixel",
+  "Glyph anti-aliasing. Subpixel is sharper on an RGB-striped LCD and shows colour fringes anywhere else.", 0, 0 },
 { "editor.tabSize", UC_T_INT, "4", 0, "Spaces a tab is rendered as.", 1, 16 },
 { "editor.insertSpaces", UC_T_BOOL, "true", 0, "Insert spaces when pressing Tab.", 0, 0 },
 { "editor.detectIndentation", UC_T_BOOL, "true", 0, "Take tab size from the file's own indentation.", 0, 0 },
@@ -67,6 +74,8 @@ static const UcSettingDef kDefs[] = {
 { "workbench.startupEditor", UC_T_ENUM, "welcome", "welcome|none", "What to open at startup.", 0, 0 },
 { "workbench.tree.indent", UC_T_INT, "10", 0, "Explorer indentation per level, px.", 4, 32 },
 { "breadcrumbs.enabled", UC_T_BOOL, "true", 0, "Show the breadcrumb bar.", 0, 0 },
+{ "scm.diffDecorations", UC_T_ENUM, "all", "all|gutter|overview|none", "Where to mark lines changed since the last commit.", 0, 0 },
+{ "diffEditor.renderSideBySide", UC_T_BOOL, "true", 0, "Show the diff view as two columns rather than inline.", 0, 0 },
 { "terminal.integrated.fontSize", UC_T_INT, "13", 0, "Terminal font size.", 8, 32 },
 { "terminal.integrated.scrollback", UC_T_INT, "400", 0, "Terminal scrollback lines.", 50, 2000 },
 { "lsp.enabled", UC_T_BOOL, "true", 0, "Use language servers where one is configured.", 0, 0 },

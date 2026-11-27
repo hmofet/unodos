@@ -1,7 +1,7 @@
 UnoCode, vendored from https://github.com/hmofet/unocode-desktop
 
-source: C:\Repos\unocode-desktop @ 4ab15f7a6258ab54a2f2c8bb16d57e57dbf2f9f7 (DIRTY)
-files:  39
+source: C:\Repos\unocode-desktop-rx @ bf036d2e7d7beaae7acf786770ecdb0b4b9d7769
+files:  45
 
 Written by pc64/tools/sync_unocode.py.  Do not edit this
 directory here - see pc64/UNOCODE-UPSTREAM.md.
