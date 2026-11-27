@@ -19,6 +19,9 @@
 #include "usbboot.h"        /* ...and whether a USB boot volume survives detach */
 #include "string.h"
 #include "uno_debug.h"      /* uno_dbg_heartbeat: no-op macro in prod builds */
+#ifdef UNO_UUI              /* the legacy core links no scheduler */
+#include "../unosched/uno_task.h"   /* the read loop is a place a task may yield */
+#endif
 #include <stdint.h>
 
 #define MAXVOL   8
@@ -813,6 +816,13 @@ static int seq_hit(int vol, const char *path, long off, uint32_t *clus, long *re
     return 1;
 }
 
+/* Counts every event that can move a cluster chain or renumber the volumes:
+ * a write, a delete, a rename, a mount. A reader that gave the processor away
+ * in the middle of a file (uno_fat_read_at, below) compares it on the way back
+ * in. It rides on uno_fat_seq_flush because that is already called at exactly
+ * those events, for the same reason. */
+static unsigned long g_chain_gen;
+
 static void seq_save(int vol, const char *path, long off, uint32_t clus)
 {
     int i;
@@ -823,7 +833,7 @@ static void seq_save(int vol, const char *path, long off, uint32_t clus)
 
 /* any write/delete/rename can move a chain out from under the cursor AND change
  * a path's start-cluster/size, so drop both the cursor and the location cache */
-void uno_fat_seq_flush(void) { g_seq.valid = 0; g_seq.loc_valid = 0; }
+void uno_fat_seq_flush(void) { g_seq.valid = 0; g_seq.loc_valid = 0; g_chain_gen++; }
 
 /* file_locate, but served from the g_seq cache when this is the same (vol,path)
  * we last resolved. A fresh resolution resets the sequential cursor, since the
@@ -880,6 +890,27 @@ long uno_fat_read_at(int vol, const char *path, long off,
     guard = 0;
     while (total < max && clus >= 2 && !fat_eoc(v, clus) && guard++ < MAXCLUS_WALK) {
         uint32_t s = skip_sec;
+#ifdef UNO_UUI
+        /* THE ONE PLACE THIS FILE GIVES THE PROCESSOR AWAY. A task reading a
+         * large file would otherwise hold the machine for the whole read, which
+         * is the frozen desktop tasks exist to remove. On the main flow this is
+         * a load and a branch.
+         *
+         * It is at the TOP of the loop because that is where nothing is half
+         * done: no cache line is held, g_bulk has been copied out, and `clus`
+         * names the next cluster to read. While this task is away other flows
+         * may read any file (they share only g_bulk and the sequential cursor,
+         * and neither is live here). What they must not do unnoticed is move
+         * THIS file's chain or remount the volume - `clus` and `v` would then
+         * describe a file that is no longer there. So that is detected and the
+         * read fails; it does not carry on into clusters that now belong to
+         * something else. A caller sees -1, the same as a file that vanished. */
+        if (uno_task_self()) {
+            unsigned long gen = g_chain_gen;
+            uno_task_checkpoint();
+            if (gen != g_chain_gen) return -1;
+        }
+#endif
         /* BULK ARM: take the whole remaining run of this cluster in one device
          * transaction. Only when we are sector-aligned (skip_byte == 0) and
          * want at least two sectors - a single sector is what the cache is for,
