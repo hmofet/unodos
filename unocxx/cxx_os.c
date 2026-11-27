@@ -380,6 +380,11 @@ int  WINAPI CloseHandle(void *h) { (void)h; return 1; }
 unsigned WINAPI GetThreadId(void *h) { return (unsigned)(size_t)h; }
 void WINAPI Sleep(unsigned ms) { if (ms) uno_task_sleep_ms(ms); else uno_task_yield(); }
 void *WINAPI LocalFree(void *p) { free(p); return 0; }
+/* libstdc++'s thread_local destructors pin "the DLL" while they are pending.
+ * A module is not unloaded under them, so there is nothing to pin. */
+int WINAPI GetModuleHandleExW(unsigned flags, const void *name, void **out)
+{ (void)flags; (void)name; if (out) *out = (void *)1; return 1; }
+int WINAPI FreeLibrary(void *h) { (void)h; return 1; }
 
 /* system_error's message: the text, in a buffer the caller LocalFree()s */
 unsigned WINAPI FormatMessageA(unsigned flags, const void *src, unsigned id,
@@ -458,13 +463,20 @@ typedef struct { int fd; } gFILE;
 static gFILE g_std[3] = { {0}, {1}, {2} };
 gFILE *__acrt_iob_func(unsigned i) { return &g_std[i < 3 ? i : 2]; }
 
+/* A module that wants its own output (a test runner reading back a summary
+ * line) sets this; every completed line is handed to it as well as logged. */
+void (*uno_cxx_line_hook)(const char *line);
+
 static char   g_line[256];
 static size_t g_line_n;
 static void line_put(char c)
 {
     if (c == '\n' || g_line_n == sizeof g_line - 1) {
         g_line[g_line_n] = 0;
-        if (g_line_n) unolog(4, 6, "c++: %s", g_line);    /* LOG_WARNING, LF_APP */
+        if (g_line_n) {
+            unolog(5, 6, "c++: %s", g_line);                 /* LOG_NOTICE, LF_APP */
+            if (uno_cxx_line_hook) uno_cxx_line_hook(g_line);
+        }
         g_line_n = 0;
         if (c == '\n') return;
     }
@@ -480,6 +492,23 @@ size_t fwrite(const void *p, size_t sz, size_t n, gFILE *f)
     return n;
 }
 int fflush(gFILE *f) { (void)f; return 0; }
+static int out_v(const char *fmt, va_list ap)
+{
+    char b[1024];
+    int n = vsnprintf(b, sizeof b, fmt, ap), i;
+    for (i = 0; b[i]; i++) line_put(b[i]);
+    return n;
+}
+int vfprintf(gFILE *f, const char *fmt, va_list ap) { (void)f; return out_v(fmt, ap); }
+int vprintf(const char *fmt, va_list ap) { return out_v(fmt, ap); }
+int fprintf(gFILE *f, const char *fmt, ...) { va_list ap; int r; (void)f; va_start(ap, fmt); r = out_v(fmt, ap); va_end(ap); return r; }
+int printf(const char *fmt, ...) { va_list ap; int r; va_start(ap, fmt); r = out_v(fmt, ap); va_end(ap); return r; }
+int __mingw_vfprintf(gFILE *f, const char *fmt, va_list ap) { (void)f; return out_v(fmt, ap); }
+int __mingw_vprintf(const char *fmt, va_list ap) { return out_v(fmt, ap); }
+int __mingw_fprintf(gFILE *f, const char *fmt, ...) { va_list ap; int r; (void)f; va_start(ap, fmt); r = out_v(fmt, ap); va_end(ap); return r; }
+int __mingw_printf(const char *fmt, ...) { va_list ap; int r; va_start(ap, fmt); r = out_v(fmt, ap); va_end(ap); return r; }
+int puts(const char *s) { while (*s) line_put(*s++); line_put('\n'); return 0; }
+int putchar(int c) { line_put((char)c); return c; }
 int write(int fd, const void *p, unsigned n) { fwrite(p, 1, n, &g_std[2]); (void)fd; return (int)n; }
 
 /* ============================================================================

@@ -25,13 +25,24 @@ void  free(void *);
 int   vsnprintf(char *, std::size_t, const char *, std::va_list);
 int   snprintf(char *, std::size_t, const char *, ...);
 [[noreturn]] void uno_mod_fail(const char *why);
+void  uno_task_checkpoint(void);
 }
 
 // ---- allocation -------------------------------------------------------------
 // Out of memory is a module failure, not a null return the code was never
 // written to check (it was compiled to expect an exception instead).
+//
+// Every allocation is also a YIELD POINT for a std::thread (a task) whose
+// slice is spent. A task only gives the processor back where it yields, and
+// C++ written for real threads does not yield: it computes. But that code was
+// already written to be interrupted anywhere, by a preemptive scheduler, so
+// pausing it at an allocation is always safe - and C++ that works for a while
+// allocates often. On the main flow, and inside its slice, this is one clock
+// read. Without it a long computation in a thread froze the desktop (and the
+// debug build's watchdog reset the machine) until it finished.
 static void *cxx_alloc(std::size_t n)
 {
+    uno_task_checkpoint();
     void *p = malloc(n ? n : 1);
     if (!p) {
         char m[80];
