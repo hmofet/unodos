@@ -130,6 +130,15 @@ typedef struct Blk {
 static unsigned char gHeap[HEAP_BYTES] __attribute__((aligned(16)));
 static Blk *gHead = 0;
 
+/* More room than the fixed arena (the Mammoth port plan, 4.9): the platform
+ * hands the heap extra regions at boot, sized from what the machine has
+ * (uefi_main.c heap_reserve). Each becomes one free block in the
+ * address-ordered list, so first-fit and coalescing work unchanged; blocks
+ * never merge ACROSS regions because they are not adjacent. */
+#define HEAP_REGIONS 4
+static struct { unsigned char *base; size_t bytes; } gRegion[HEAP_REGIONS + 1];
+static int gNRegion;
+
 #define ALIGN16(n) (((n) + 15u) & ~(size_t)15u)
 #define HDR        ALIGN16(sizeof(Blk))
 
@@ -139,6 +148,51 @@ static void heap_init(void)
     gHead->size = HEAP_BYTES - HDR;
     gHead->used = 0;
     gHead->next = 0;
+    gRegion[0].base = gHeap; gRegion[0].bytes = HEAP_BYTES; gNRegion = 1;
+}
+
+static int heap_owns(const void *p)
+{
+    int i;
+    for (i = 0; i < gNRegion; i++)
+        if ((const unsigned char *)p >= gRegion[i].base &&
+            (const unsigned char *)p < gRegion[i].base + gRegion[i].bytes) return 1;
+    return 0;
+}
+
+/* give the heap [base, base+bytes); 1 = taken */
+int uno_heap_add_region(void *base, size_t bytes)
+{
+    Blk *nb, **pp;
+    unsigned char *b = (unsigned char *)(((size_t)base + 15u) & ~(size_t)15u);
+    if (!gHead) heap_init();
+    if (gNRegion > HEAP_REGIONS || !base) return 0;
+    bytes -= (size_t)(b - (unsigned char *)base);
+    bytes &= ~(size_t)15u;
+    if (bytes < HDR + 4096) return 0;
+    nb = (Blk *)b;
+    nb->size = bytes - HDR; nb->used = 0;
+    for (pp = &gHead; *pp && (unsigned char *)*pp < b; pp = &(*pp)->next) ;
+    nb->next = *pp; *pp = nb;
+    gRegion[gNRegion].base = b; gRegion[gNRegion].bytes = bytes; gNRegion++;
+    return 1;
+}
+
+/* bytes free in the heap right now, and the largest single block: what a
+ * module sizes its budgets from (exported) */
+unsigned long long uno_mem_free_bytes(void)
+{
+    Blk *b; unsigned long long f = 0;
+    if (!gHead) heap_init();
+    for (b = gHead; b; b = b->next) if (!b->used) f += b->size;
+    return f;
+}
+unsigned long long uno_mem_largest_free(void)
+{
+    Blk *b; unsigned long long l = 0;
+    if (!gHead) heap_init();
+    for (b = gHead; b; b = b->next) if (!b->used && b->size > l) l = b->size;
+    return l;
 }
 
 #ifdef UNO_DEBUG
@@ -213,7 +267,7 @@ void free(void *p)
     b = (Blk *)((unsigned char *)p - HDR);
     /* reject pointers that aren't inside the arena, and double-frees, rather
        than corrupting block metadata. */
-    if ((unsigned char *)b < gHeap || (unsigned char *)b >= gHeap + HEAP_BYTES)
+    if (!heap_owns(b))
         return;
     if (!b->used) return;
     b->used = 0;

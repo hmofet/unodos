@@ -1002,6 +1002,48 @@ static int cfg_word(const char *w)
     return 0;
 }
 
+/* The heap's first step (docs/MAMMOTH-PORT-PLAN.md 4.9). malloc's arena was a
+ * fixed 32 MB in .bss whatever the machine had, shared by the kernel and every
+ * app. Before the firmware goes, give the heap a share of what the memory map
+ * says is free: a quarter, at most 512 MiB, at least 16 MiB, halving on a
+ * refusal, below 4 GiB (a driver may DMA into a malloc'd buffer). The other
+ * three quarters stay for the module arena, an appliance's guest carve and the
+ * firmware itself. A BIOS boot keeps the 32 MB: it has one bump allocator and
+ * the module arena owns it (pc64_modload.c). */
+static unsigned long long gHeapGrown;
+unsigned long long uno_heap_grown(void) { return gHeapGrown; }
+int uno_heap_add_region(void *base, unsigned long long bytes);
+static void heap_reserve(void)
+{
+    typedef EFI_STATUS (*GMM_FN)(UINTN *, void *, UINTN *, UINTN *, UINT32 *);
+    typedef EFI_STATUS (*AP_FN)(UINTN, UINTN, UINTN, unsigned long long *);
+    UINTN sz = sizeof gMMap, key = 0, dsz = 0, i;
+    UINT32 ver = 0;
+    unsigned long long freeb = 0, want;
+    if (!gBS || gHeapGrown) return;
+    if (((GMM_FN)gBS->GetMemoryMap)(&sz, gMMap, &key, &dsz, &ver) != EFI_SUCCESS || !dsz) return;
+    for (i = 0; i + dsz <= sz; i += dsz) {
+        UINT32 type = *(UINT32 *)(gMMap + i);
+        unsigned long long pages = *(unsigned long long *)(gMMap + i + 24);
+        if (type == 7) freeb += pages << 12;          /* EfiConventionalMemory */
+    }
+    want = freeb / 4;
+    if (want > (512ull << 20)) want = 512ull << 20;
+    want &= ~0xFFFFFull;
+    while (want >= (16ull << 20)) {
+        unsigned long long mem = 0xFFFFFFFFull;       /* AllocateMaxAddress  */
+        if (((AP_FN)gBS->AllocatePages)(1, 2 /* EfiLoaderData */, (UINTN)(want >> 12), &mem)
+                == EFI_SUCCESS) {
+            if (uno_heap_add_region((void *)mem, want)) gHeapGrown = want;
+            uno_dbg_log("heap: +%llu MiB at 0x%llx (%llu MiB conventional free)",
+                        want >> 20, mem, freeb >> 20);
+            return;
+        }
+        want >>= 1;
+    }
+    uno_dbg_log("heap: no extra region (%llu MiB conventional free)", freeb >> 20);
+}
+
 static int try_detach(void)
 {
     typedef EFI_STATUS (*GMM_FN)(UINTN *, void *, UINTN *, UINTN *, UINT32 *);
@@ -1498,6 +1540,7 @@ void uno_pc64_init(void)
          * looking perfectly healthy. */
         { void uno_modload_reserve(void); uno_modload_reserve(); }
     } else {
+        heap_reserve();             /* while AllocatePages still exists */
         splash_stage(4, "detaching from firmware");
         try_detach();               /* M3: leave the firmware behind if the
                                        native stack covers this machine */
