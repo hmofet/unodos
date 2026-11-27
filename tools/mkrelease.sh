@@ -72,6 +72,15 @@ if [ -d pc64/build/esp ]; then
         exit 1
     fi
     echo "[fw] gate passed: no firmware blobs staged in pc64/build/esp"
+    # The exFAT gate (pc64/exfat.h, docs/MAMMOTH-PORT-PLAN.md 4.3): published
+    # images are built UNO_EXFAT=0, and a kernel carrying the driver carries
+    # its marker string.
+    if grep -rlaF UNODOS-EXFAT-DRIVER pc64/build/esp --include='*.EFI' --include='*.efi' 2>/dev/null | grep -q .; then
+        echo "REFUSING TO STAGE: the pc64 kernel in pc64/build/esp has the exFAT" >&2
+        echo "driver in it. Rebuild with UNO_EXFAT=0 before releasing." >&2
+        exit 1
+    fi
+    echo "[exfat] gate passed: no exFAT driver in the staged kernel"
     # Mammoth is a separate, private project (pc64/MAMMOTH.md): an image built
     # with MAMMOTH_SRC must not be published by accident.
     if [ -z "${MKRELEASE_ALLOW_MAMMOTH:-}" ] && \

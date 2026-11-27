@@ -160,6 +160,14 @@ if [ "$1" != "legacy" ]; then
     # and what gives detached machines USB keyboards and mice.
     UCF="$CFLAGS $DBGDEF -DUNO_UUI -DUNO_I2C_TRACKPAD -DUNO_BG_CACHE -DUNO_ACPI -DUNO_XHCI \
          -I../unoui -I../unosound -I../unomedia -I../unoacpi -I../unoacpi/uacpi/include"
+    # exFAT (exfat.h): compiled in by default, OUT with UNO_EXFAT=0 - the
+    # published images are built that way (docs/MAMMOTH-PORT-PLAN.md 4.3) and
+    # tools/mkrelease.sh refuses a kernel that still carries the driver.
+    if [ "${UNO_EXFAT:-1}" != "0" ]; then
+        UCF="$UCF -DUNO_EXFAT"
+    else
+        echo "[build] UNO_EXFAT=0: no exFAT driver in this kernel"
+    fi
     OBJS=""
     # UnoSound live sequencer (game/app audio over the PC-speaker voice)
     pc "$CC" $UCF -c -o "build/unosound_seq.o" "../unosound/unosound_seq.c"; OBJS="$OBJS build/unosound_seq.o"
@@ -178,7 +186,7 @@ if [ "$1" != "legacy" ]; then
     # and harnesses say BROWSER_ENGINE=uw to mean "boot with the engine", and
     # because the flow painter remains the default.
     if [ "${BROWSER_ENGINE:-}" = "uw" ]; then UCF="$UCF -DUW_ENGINE"; fi
-    for f in pc64_fetch pc64_cookie pc64_cache webjs fb mac_compat pc64_libc pc64_io pc64_pci uno_devmgr pc64_math pc64_fs blkdev ahci nvme sdhci ide fat unostorage hid_kbd uno_binds i2c_hid xhci usbio usbboot usbmsc usbhid detachgate unovirt hv_svm hv_vmx unovdev unoamp_out unoamp_in unoamp_skin unoamp_vis unoamp_dsp unoamp_enc unoamp_mod unoamp_app unoamp_ui pc64_mtrr ax88179 rtl8152 iwlwifi rtwifi mrvlwifi wifi_wpa wifi_sae uefi_main bios_entry pc64_native pc64_uui pc64_uui_apps pc64_write pc64_files pc64_music pc64_clock pc64_media pc64_modload pc64_games js pc64_http pc64_font pc64_browser pc64_icons pc64_qoi pc64_pkg e1000 e1000e igb r8169 net netdisc tls tls_entropy tls_ca acpi_host installer snd_pcm snd_mus hdaudio ac97 unosecure unoscript unoscript_path pc64_accounts unoauto unoauto_compat unoauto_gate unoauto_probe unoauto_remote unoauto_serial unoauto_screen ed25519 unossh_wire unossh unossh_auth unossh_store unossh_cmd sshapp_ui unolog unovdev_pc hv_phases unovdev_net unovirt_mgr unostream unoterm unoxfer unoxfer_local unoxfer_scp unoxfer_http unoxfer_tftp unoxfer_job unoxfer_cmd xferapp_ui pc64_tasks pc64_filedlg; do
+    for f in pc64_fetch pc64_cookie pc64_cache webjs fb mac_compat pc64_libc pc64_io pc64_pci uno_devmgr pc64_math pc64_fs blkdev ahci nvme sdhci ide fat unostorage hid_kbd uno_binds i2c_hid xhci usbio usbboot usbmsc usbhid detachgate unovirt hv_svm hv_vmx unovdev unoamp_out unoamp_in unoamp_skin unoamp_vis unoamp_dsp unoamp_enc unoamp_mod unoamp_app unoamp_ui pc64_mtrr ax88179 rtl8152 iwlwifi rtwifi mrvlwifi wifi_wpa wifi_sae uefi_main bios_entry pc64_native pc64_uui pc64_uui_apps pc64_write pc64_files pc64_music pc64_clock pc64_media pc64_modload pc64_games js pc64_http pc64_font pc64_browser pc64_icons pc64_qoi pc64_pkg e1000 e1000e igb r8169 net netdisc tls tls_entropy tls_ca acpi_host installer snd_pcm snd_mus hdaudio ac97 unosecure unoscript unoscript_path pc64_accounts unoauto unoauto_compat unoauto_gate unoauto_probe unoauto_remote unoauto_serial unoauto_screen ed25519 unossh_wire unossh unossh_auth unossh_store unossh_cmd sshapp_ui unolog unovdev_pc hv_phases unovdev_net unovirt_mgr unostream unoterm unoxfer unoxfer_local unoxfer_scp unoxfer_http unoxfer_tftp unoxfer_job unoxfer_cmd xferapp_ui pc64_tasks pc64_filedlg partwalk ntfs; do
         pc "$CC" $UCF $DBGSAN -c -o "build/$f.o" "$f.c"; OBJS="$OBJS build/$f.o"
     done
     # unosched: the task tier - cooperative tasks on their own stacks, and the
@@ -209,6 +217,9 @@ if [ "$1" != "legacy" ]; then
     # file: no sanitizer, same as quickjs and uACPI.
     pc "$CC" $UCF -Iunocode -c -o build/uc_rx.o unocode/uc_rx.c; OBJS="$OBJS build/uc_rx.o"
     pc "$CC" $UCF $DBGSAN -Iunocode -I../unorx -c -o build/uno_rx.o ../unorx/uno_rx.c; OBJS="$OBJS build/uno_rx.o"
+    if [ "${UNO_EXFAT:-1}" != "0" ]; then
+        pc "$CC" $UCF $DBGSAN -c -o build/exfat.o exfat.c; OBJS="$OBJS build/exfat.o"
+    fi
     # quickjs: the vendored second JS engine behind js_run()'s dispatch (see
     # pc64/quickjs/VENDOR.md for the personality + layout pins - do not trim
     # them). Its OWN flag set: compat/ FIRST on the include path so the

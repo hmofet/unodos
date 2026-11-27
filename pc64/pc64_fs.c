@@ -21,6 +21,10 @@
 #include "fat.h"
 #include "blkdev.h"   /* uno_bdev.is_boot, for uno_fs_is_boot() */
 #include "unoauto.h"     /* fs.read / fs.write tap points (no-op in prod) */
+#ifdef UNO_EXFAT
+#include "exfat.h"       /* files over 4 GiB (a build flag: exfat.h says why) */
+#endif
+#include "ntfs.h"        /* Windows disks, read-only */
 
 /* pc64_io.c (RAM disk) */
 int  uno_ramfs_count(void);
@@ -47,6 +51,17 @@ unsigned int uno_efifs_serial(int vol);          /* BPB volume id, 0 unknown  */
 #define KIND_RAM 0
 #define KIND_FAT 1
 #define KIND_FW  2
+#define KIND_EXFAT 3     /* native exFAT (exfat.c), when built with UNO_EXFAT */
+#define KIND_NTFS  4     /* native NTFS, read-only (ntfs.c)                   */
+/* The two newer kinds answer the path-based calls below through their handle
+ * operations (the gen_* helpers at the end of this file) rather than through a
+ * per-call function of their own. */
+static int  gen_kind(int vol);
+static long gen_read_at(int vol, const char *name, long off, unsigned char *buf, long max);
+static long gen_size(int vol, const char *name);
+static int  gen_write(int vol, const char *name, const unsigned char *buf, long len);
+static int  gen_list(int vol, const char *dir, char *names, int stride, int maxn, int files_only);
+static int  gen_isdir(int vol, const char *path);
 #define MAXMAP   20
 static struct { int kind, idx; } g_map[MAXMAP];
 static int g_nmap, g_mapped;
@@ -64,6 +79,12 @@ static void build_map(void)
 
     nfat = uno_fat_volumes();
     for (i = 0; i < nfat && m < MAXMAP; i++) { g_map[m].kind = KIND_FAT; g_map[m].idx = i; m++; }
+#ifdef UNO_EXFAT
+    uno_exfat_init();
+    for (i = 0; i < uno_exfat_volumes() && m < MAXMAP; i++) { g_map[m].kind = KIND_EXFAT; g_map[m].idx = i; m++; }
+#endif
+    uno_ntfs_init();
+    for (i = 0; i < uno_ntfs_volumes() && m < MAXMAP; i++) { g_map[m].kind = KIND_NTFS; g_map[m].idx = i; m++; }
 
     /* firmware SFS volumes exist only while boot services are live */
     if (!uno_pc64_detached()) {
@@ -93,6 +114,10 @@ const char *uno_fs_volume_name(int vol)
     case KIND_RAM: return "RAM";
     case KIND_FAT: { const char *l = uno_fat_label(g_map[vol].idx);
                      return (l && l[0] && l[0] != ' ') ? l : "Disk"; }
+#ifdef UNO_EXFAT
+    case KIND_EXFAT: { const char *l = uno_exfat_label(g_map[vol].idx); return l[0] ? l : "exFAT"; }
+#endif
+    case KIND_NTFS: { const char *l = uno_ntfs_label(g_map[vol].idx); return l[0] ? l : "NTFS"; }
     default:       return "USB";
     }
 }
@@ -105,6 +130,12 @@ static int  g_cache_n, g_cache_vol = -2;
  * caller already ran uno_blk_detach + uno_fat_remount) */
 void uno_fs_remap(void)
 {
+    /* exFAT and NTFS lost their transport too: mount them again over the
+     * current block devices (fat.c's caller already remounted FAT) */
+#ifdef UNO_EXFAT
+    uno_exfat_remount();
+#endif
+    uno_ntfs_remount();
     g_mapped = 0;
     g_cache_vol = -2;
     build_map();
@@ -122,6 +153,12 @@ int uno_fs_list_begin(int vol)
             int j; for (j = 0; j < 12 && fn[i][j]; j++) g_cache[i][j] = fn[i][j]; g_cache[i][j] = 0;
         }
         g_cache_n = n < 64 ? n : 64; g_cache_vol = vol;
+        return g_cache_n;
+    }
+    if (gen_kind(vol)) {
+        g_cache_n = gen_list(vol, "", &g_cache[0][0], 32, 64, 1);
+        if (g_cache_n > 64) g_cache_n = 64;
+        g_cache_vol = vol;
         return g_cache_n;
     }
     g_cache_vol = vol;
@@ -208,6 +245,7 @@ int uno_fs_list_dir(int vol, const char *dir, char *names, int stride, int maxn)
             put_name(names + (long)i * stride, stride, fn[i], 12);
         return n;
     }
+    if (gen_kind(vol)) return gen_list(vol, dir, names, stride, maxn, 1);
     {
         static char en[64][32];
         int n = uno_efifs_snapshot_dir(g_map[vol].idx, dir, en, 64), i;
@@ -244,6 +282,7 @@ long uno_fs_read_at(int vol, const char *name, long off,
     if (vol < 0 || vol >= g_nmap || fw_dead(vol)) return -1;
     if (g_map[vol].kind == KIND_RAM) return uno_ramfs_read_at(name, off, buf, max);
     if (g_map[vol].kind == KIND_FAT) return uno_fat_read_at(g_map[vol].idx, name, off, buf, max);
+    if (gen_kind(vol)) return gen_read_at(vol, name, off, buf, max);
     return uno_efifs_read_at(g_map[vol].idx, name, off, buf, max);
 }
 
@@ -253,6 +292,7 @@ long uno_fs_size(int vol, const char *name)
     if (vol < 0 || vol >= g_nmap || fw_dead(vol)) return -1;
     if (g_map[vol].kind == KIND_RAM) return uno_ramfs_size(name);
     if (g_map[vol].kind == KIND_FAT) return uno_fat_size(g_map[vol].idx, name);
+    if (gen_kind(vol)) return gen_size(vol, name);
     return uno_efifs_size(g_map[vol].idx, name);
 }
 
@@ -266,6 +306,7 @@ int uno_fs_write(int vol, const char *name, const unsigned char *buf, long len)
     if (vol < 0 || vol >= g_nmap) return 0;
     if (g_map[vol].kind == KIND_RAM) return uno_ramfs_write(name, buf, len);
     if (g_map[vol].kind == KIND_FAT) return uno_fat_write(g_map[vol].idx, name, buf, len);
+    if (gen_kind(vol)) return gen_write(vol, name, buf, len);
     /* firmware SFS: writable while boot services are live (dead after detach).
      * This is how an ATTACHED machine writes its USB stick - the A/B OS-update
      * path in the remote channel. */
@@ -278,6 +319,9 @@ int uno_fs_writable(int vol)
     build_map();
     if (vol < 0 || vol >= g_nmap) return 0;
     if (g_map[vol].kind == KIND_FW) return !fw_dead(vol);   /* fw SFS: RW while attached */
+#ifdef UNO_EXFAT
+    if (g_map[vol].kind == KIND_EXFAT) return uno_exfat_writable(g_map[vol].idx);
+#endif
     return g_map[vol].kind == KIND_RAM || g_map[vol].kind == KIND_FAT;
 }
 
@@ -289,6 +333,9 @@ int uno_fs_mkdir(int vol, const char *path)
     build_map();
     if (vol < 0 || vol >= g_nmap) return 0;
     if (g_map[vol].kind == KIND_FAT) return uno_fat_mkdir(g_map[vol].idx, path);
+#ifdef UNO_EXFAT
+    if (g_map[vol].kind == KIND_EXFAT) return uno_exfat_mkdir(g_map[vol].idx, path);
+#endif
     return 0;
 }
 
@@ -309,6 +356,7 @@ int uno_fs_isdir(int vol, const char *path)
     build_map();
     if (vol < 0 || vol >= g_nmap) return 0;
     if (g_map[vol].kind == KIND_FAT) return uno_fat_isdir(g_map[vol].idx, path);
+    if (gen_kind(vol)) return gen_isdir(vol, path);
     return 0;
 }
 
@@ -379,7 +427,8 @@ int uno_fs_copytree(int src_vol, int dst_vol, unsigned char *scratch, long cap,
     return files;
 }
 
-/* what backs a volume: KIND_RAM / KIND_FAT / KIND_FW, or -1 for a bad index */
+/* what backs a volume: KIND_RAM / KIND_FAT / KIND_FW / KIND_EXFAT (3) /
+ * KIND_NTFS (4), or -1 for a bad index */
 int uno_fs_kind(int vol)
 {
     build_map();
@@ -655,6 +704,53 @@ static const uno_fsops k_fw_ops = {
     ro_noop2, ro_noop1, ro_free, fw_opendir, fw_readdir, fw_closedir
 };
 
+#ifdef UNO_EXFAT
+/* ---- native exFAT --------------------------------------------------------------- */
+static void *xo_open(int i, const char *p, int m) { return uno_exfat_open(i, p, m); }
+static void  xo_close(void *h) { uno_exfat_close((uno_exfat_file *)h); }
+static long long xo_fsize(void *h) { return uno_exfat_fsize((uno_exfat_file *)h); }
+static long  xo_pread(void *h, unsigned long long o, void *b, long n) { return uno_exfat_pread((uno_exfat_file *)h, o, b, n); }
+static long  xo_pwrite(void *h, unsigned long long o, const void *b, long n) { return uno_exfat_pwrite((uno_exfat_file *)h, o, b, n); }
+static int   xo_trunc(void *h, unsigned long long s) { return uno_exfat_ftruncate((uno_exfat_file *)h, s); }
+static int   xo_sync(void *h) { return uno_exfat_fsync((uno_exfat_file *)h); }
+static void *xo_opendir(int i, const char *p) { return uno_exfat_opendir(i, p); }
+static int   xo_readdir(void *d, uno_dirent *o)
+{
+    uno_fat_dirent e;
+    if (!uno_exfat_readdir((uno_exfat_dir *)d, &e)) return 0;
+    memcpy(o->name, e.name, sizeof o->name);
+    o->size = e.size; o->is_dir = e.is_dir; o->mtime = e.mtime;
+    return 1;
+}
+static void  xo_closedir(void *d) { uno_exfat_closedir((uno_exfat_dir *)d); }
+static const uno_fsops k_exfat_ops = {
+    xo_open, xo_close, xo_fsize, xo_pread, xo_pwrite, xo_trunc, xo_sync,
+    uno_exfat_replace, uno_exfat_remove, uno_exfat_free_bytes,
+    xo_opendir, xo_readdir, xo_closedir
+};
+#endif
+
+/* ---- native NTFS: read-only ------------------------------------------------------- */
+static void *no_open(int i, const char *p, int m)
+{ return (m & (UNO_O_RDWR | UNO_O_TEMP)) ? 0 : (void *)uno_ntfs_open(i, p); }
+static void  no_close(void *h) { uno_ntfs_close((uno_ntfs_file *)h); }
+static long long no_fsize(void *h) { return uno_ntfs_fsize((uno_ntfs_file *)h); }
+static long  no_pread(void *h, unsigned long long o, void *b, long n) { return uno_ntfs_pread((uno_ntfs_file *)h, o, b, n); }
+static void *no_opendir(int i, const char *p) { return uno_ntfs_opendir(i, p); }
+static int   no_readdir(void *d, uno_dirent *o)
+{
+    uno_fat_dirent e;
+    if (!uno_ntfs_readdir((uno_ntfs_dir *)d, &e)) return 0;
+    memcpy(o->name, e.name, sizeof o->name);
+    o->size = e.size; o->is_dir = e.is_dir; o->mtime = e.mtime;
+    return 1;
+}
+static void  no_closedir(void *d) { uno_ntfs_closedir((uno_ntfs_dir *)d); }
+static const uno_fsops k_ntfs_ops = {
+    no_open, no_close, no_fsize, no_pread, fw_pwrite, fw_trunc, fw_sync,
+    ro_noop2, ro_noop1, ro_free, no_opendir, no_readdir, no_closedir
+};
+
 static const uno_fsops *vol_ops(int vol, int *idx)
 {
     build_map();
@@ -663,6 +759,10 @@ static const uno_fsops *vol_ops(int vol, int *idx)
     switch (g_map[vol].kind) {
     case KIND_RAM: return &k_ram_ops;
     case KIND_FAT: return &k_fat_ops;
+#ifdef UNO_EXFAT
+    case KIND_EXFAT: return &k_exfat_ops;
+#endif
+    case KIND_NTFS: return &k_ntfs_ops;
     default:       return &k_fw_ops;
     }
 }
@@ -760,4 +860,59 @@ int uno_fs_close_range(const void *lo, const void *hi)
             if ((const char *)d->owner >= l && (const char *)d->owner < h) { uno_fs_closedir(d); n++; again = 1; break; }
     }
     return n;
+}
+
+/* ---- the path-based calls for the newer kinds, over their handles ----------------- */
+static int gen_kind(int vol)
+{
+    return vol >= 0 && vol < g_nmap &&
+           (g_map[vol].kind == KIND_EXFAT || g_map[vol].kind == KIND_NTFS);
+}
+static long gen_read_at(int vol, const char *name, long off, unsigned char *buf, long max)
+{
+    int idx; const uno_fsops *o = vol_ops(vol, &idx);
+    void *h; long r;
+    if (!o || off < 0 || !(h = o->open(idx, name, UNO_O_READ))) return -1;
+    r = o->pread(h, (unsigned long long)off, buf, max);
+    o->close(h);
+    return r;
+}
+static long gen_size(int vol, const char *name)
+{
+    int idx; const uno_fsops *o = vol_ops(vol, &idx);
+    void *h; long long n;
+    if (!o || !(h = o->open(idx, name, UNO_O_READ))) return -1;
+    n = o->fsize(h);
+    o->close(h);
+    return n > 0x7FFFFFFFll ? 0x7FFFFFFF : (long)n;   /* this API's long stops at 2 GiB */
+}
+static int gen_write(int vol, const char *name, const unsigned char *buf, long len)
+{
+    int idx, ok; const uno_fsops *o = vol_ops(vol, &idx);
+    void *h;
+    if (!o || len < 0 || !(h = o->open(idx, name, UNO_O_RDWR | UNO_O_CREATE | UNO_O_TRUNC))) return 0;
+    ok = o->pwrite(h, 0, buf, len) == len;
+    o->close(h);
+    return ok;
+}
+static int gen_list(int vol, const char *dir, char *names, int stride, int maxn, int files_only)
+{
+    int idx, n = 0; const uno_fsops *o = vol_ops(vol, &idx);
+    void *d; uno_dirent e;
+    if (!o || !(d = o->opendir(idx, dir ? dir : ""))) return 0;
+    while (o->readdir(d, &e)) {
+        if (files_only && e.is_dir) continue;
+        if (n < maxn) put_name(names + (long)n * stride, stride, e.name, 255);
+        n++;
+    }
+    o->closedir(d);
+    return n;
+}
+static int gen_isdir(int vol, const char *path)
+{
+    int idx; const uno_fsops *o = vol_ops(vol, &idx);
+    void *d;
+    if (!o || !(d = o->opendir(idx, path))) return 0;
+    o->closedir(d);
+    return 1;
 }
