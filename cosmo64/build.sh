@@ -23,7 +23,7 @@ cd "$(dirname "$0")"
 
 PY="${PY:-python3}"
 BUILDHOST="${BUILDHOST:-buildhost}"   # an ssh alias for the Linux build box
-QDIR="/work/unodos-pc64arm"
+QDIR="${QDIR:-/work/unodos-pc64arm}"   # QDIR=/scratch/... keeps build churn off a snapshotted disk
 LMBIN="/opt/llvm-mingw-20260826-ucrt-ubuntu-22.04-x86_64/bin"
 CC="$LMBIN/aarch64-w64-mingw32-clang"
 
@@ -77,7 +77,14 @@ stage_tree() {
       --exclude=pc64/upy --exclude=pc64/unocode --exclude=pc64/quickjs \
       --exclude=pc64/shots --exclude=pc64/flash --exclude=pc64/remote \
       --exclude=pc64/build --exclude=pc64/tools \
-      pc64 unoui uno3d unosound unomedia unoacpi unojs unoweb unodoc) | ssh "$BUILDHOST" "tar xzf - -C $QDIR"
+      pc64 unoui uno3d unosound unomedia unoacpi unojs unoweb unodoc \
+      unosched unorx) | ssh "$BUILDHOST" "tar xzf - -C $QDIR"
+  # pc64/unocode is excluded (the editor is a module this image does not
+  # build), but its regex engine is the KERNEL's now: unorx compiles
+  # unocode/uc_rx.c once and exports it (../unorx/README.md). Those two files
+  # go over on their own, like csslib's header below.
+  ssh "$BUILDHOST" "mkdir -p $QDIR/pc64/unocode"
+  scp -q ../pc64/unocode/uc_rx.c ../pc64/unocode/uc_rx.h "$BUILDHOST:$QDIR/pc64/unocode/"
   # csslib is NOT staged: 57k lines of vendored CSS for a second cascade this
   # image does not carry. But pc64_browser.c includes its embedder header, so
   # that ONE file goes over on its own and stubs.c answers its three functions.
@@ -122,7 +129,16 @@ shell )
           theme_amiga theme_c64 theme_apple2 theme_next"
   PCORE="fb pc64_libc pc64_math pc64_font pc64_icons pc64_qoi pc64_uui_apps \
          mac_compat pc64_io pc64_write pc64_clock pc64_files pc64_uui \
-         fat pc64_fs hid_kbd net uno_binds unolog"
+         fat pc64_fs hid_kbd net uno_binds unolog \
+         pc64_tasks pc64_filedlg partwalk ntfs"
+  # The Mammoth port's kernel pieces (docs/MAMMOTH-PORT-PLAN.md), compiled
+  # unchanged: the task tier (pc64_tasks.c is pc64's half; its TSC, RTC and
+  # delay calls are platform.c's and clock.c's here, so nothing is forked),
+  # the shell's file dialog, the partition walk and the read-only NTFS
+  # driver behind pc64_fs.c. exFAT stays out: it is UNO_EXFAT-only, and that
+  # flag is not set here. ../unosched/uno_task.c carries an aarch64 context
+  # switch of its own, so the same scheduler runs on this core.
+  RXCF="-I$QDIR/pc64/unocode -I$QDIR/unorx"
   # The providers slice (after M8): three portable subsystems that were
   # export stubs, compiled for real now that modules can reach them.
   # uno_binds (key bindings + app prefs, persisted beside SHELL.CFG) and
@@ -185,7 +201,12 @@ shell )
   # eMMC log, where a load that fails on the device can be read afterwards;
   # its aarch64 branch calls uno_pc64_code_sync (cpu.s) after writing a
   # module's code. The arena it allocates from is platform.c's.
-  MODLOAD="-DUNO_MODLOAD_LOG"
+  # -DMOD_ARENA_PAGES=1024u keeps the arena at the 4 MB this image was laid
+  # out for: pc64 grew its default to 8 MB for UnoCode and a C++ module like
+  # Mammoth resident together, this image builds neither, and platform.c's
+  # static carve-out is .bss -- 4 MB more of it reaches 0x48000000, where
+  # QEMU's -kernel loader puts the DTB, and the gate loses the framebuffer.
+  MODLOAD="-DUNO_MODLOAD_LOG -DMOD_ARENA_PAGES=1024u"
   # M6: unoautomate + the URC remote channel, compiled UNCHANGED. The two
   # files that carry the privilege gate are built -DUNO_DEBUG (per file, like
   # the usb renames -- no shared header changes layout under it) because the
@@ -339,22 +360,25 @@ shell )
   echo "[shell] BearSSL: $(echo $BSSL | wc -w) files"
 
   ssh "$BUILDHOST" "set -e; cd $QDIR/cosmo64 && \
-    for f in $UNOUI; do $CC $SHCF -c ../unoui/\$f.c -o build/u_\$f.o; done && \
-    for f in $THEMES; do $CC $SHCF -c ../unoui/themes/\$f.c -o build/t_\$f.o; done && \
-    for f in $PCORE; do $CC $SHCF -c ../pc64/\$f.c -o build/p_\$f.o; done && \
+    for f in $UNOUI; do $CC $SHCF -c ../unoui/\$f.c -o build/u_\$f.o || exit 1; done && \
+    for f in $THEMES; do $CC $SHCF -c ../unoui/themes/\$f.c -o build/t_\$f.o || exit 1; done && \
+    for f in $PCORE; do $CC $SHCF -c ../pc64/\$f.c -o build/p_\$f.o || exit 1; done && \
+    $CC $SHCF -c ../unosched/uno_task.c -o build/p_uno_task.o && \
+    $CC $SHCF $RXCF -w -c ../pc64/unocode/uc_rx.c -o build/p_uc_rx.o && \
+    $CC $SHCF $RXCF -c ../unorx/uno_rx.c -o build/p_uno_rx.o && \
     $CC $SHCF $MODLOAD -c ../pc64/pc64_modload.c -o build/p_pc64_modload.o && \
     $CC $SHCF $GAMES -c ../pc64/pc64_games.c -o build/p_pc64_games.o && \
-    for f in $U3D; do $CC $SHCF -c ../uno3d/\$f.c -o build/p_\$f.o; done && \
-    for f in $UJS; do $CC $SHCF -c ../unojs/\$f.c -o build/p_\$f.o; done && \
-    for f in $UWEB; do $CC $SHCF -c ../unoweb/\$f.c -o build/p_\$f.o; done && \
-    for f in $UMI; do $CC $SHCF -c ../unomedia/\$f.c -o build/p_\$f.o; done && \
-    for f in $BROWSER; do $CC $SHCF -c ../pc64/\$f.c -o build/p_\$f.o; done && \
+    for f in $U3D; do $CC $SHCF -c ../uno3d/\$f.c -o build/p_\$f.o || exit 1; done && \
+    for f in $UJS; do $CC $SHCF -c ../unojs/\$f.c -o build/p_\$f.o || exit 1; done && \
+    for f in $UWEB; do $CC $SHCF -c ../unoweb/\$f.c -o build/p_\$f.o || exit 1; done && \
+    for f in $UMI; do $CC $SHCF -c ../unomedia/\$f.c -o build/p_\$f.o || exit 1; done && \
+    for f in $BROWSER; do $CC $SHCF -c ../pc64/\$f.c -o build/p_\$f.o || exit 1; done && \
     $CC $SHCF $HTTPCF -c ../pc64/pc64_http.c -o build/p_pc64_http.o && \
-    for f in $TLS; do $CC $SHCF -c ../pc64/\$f.c -o build/p_\$f.o; done && \
+    for f in $TLS; do $CC $SHCF -c ../pc64/\$f.c -o build/p_\$f.o || exit 1; done && \
     $CC $SHCF $ENTCF -c ../pc64/tls_entropy.c -o build/p_tls_entropy.o && \
     for c in $BSSL; do \
         b=\$(basename \$c .c); \
-        $CC $BSSLCF -c \$c -o build/bs_\$b.o; \
+        $CC $BSSLCF -c \$c -o build/bs_\$b.o || exit 1; \
     done && \
     if [ -n \"$SND\" ]; then \
         for f in $SNDPC; do $CC $SHCF -c ../pc64/\$f.c -o build/p_\$f.o || exit 1; done; \
@@ -363,8 +387,8 @@ shell )
     else \
         for f in $SNDPC $UMA unosound_seq; do rm -f build/p_\$f.o; done; rm -f build/c_afe.o; \
     fi && \
-    for f in $URC; do $CC $SHCF -c ../pc64/\$f.c -o build/p_\$f.o; done && \
-    for f in $URCDBG; do $CC $SHCF -DUNO_DEBUG -c ../pc64/\$f.c -o build/p_\$f.o; done && \
+    for f in $URC; do $CC $SHCF -c ../pc64/\$f.c -o build/p_\$f.o || exit 1; done && \
+    for f in $URCDBG; do $CC $SHCF -DUNO_DEBUG -c ../pc64/\$f.c -o build/p_\$f.o || exit 1; done && \
     $CC $USBCF -DC64_XDMA -c ../pc64/xhci.c -o build/p_xhci.o && \
     $CC $USBCF -Duno_usb_get_config=c64_usb_get_config \
         -Duno_usb_control=c64_usb_control \
@@ -378,7 +402,7 @@ shell )
     if $OBJDUMP -h build/p_xhci.o | grep -Eq '\.bss +0*[1-9a-f]'; then \
         echo 'BUILD TRIPWIRE: xhci.o still has a .bss -- DMA memory would be cached' >&2; exit 1; fi && \
     { $OBJDUMP -h build/p_xhci.o | grep -q '\.xdma' || { echo 'BUILD TRIPWIRE: no .xdma section in xhci.o' >&2; exit 1; }; } && \
-    for f in $C64; do $CC $SHCF -mstrict-align -c \$f.c -o build/c_\$f.o; done && \
+    for f in $C64; do $CC $SHCF -mstrict-align -c \$f.c -o build/c_\$f.o || exit 1; done && \
     $CC $SHCF -mstrict-align -c mmu.c -o build/mmu_sa.o && \
     $CC -c entry.s -o build/entry.o && \
     $CC -c cpu.s -o build/cpu.o && \

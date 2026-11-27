@@ -88,6 +88,25 @@ int js_run_qjs(const char *src, char *out, int outmax, char *log, int logmax)
     return 2;
 }
 
+/* strtod: on x86 the kernel's comes from quickjs's port layer (qjs_port.c,
+ * over its correctly-rounding js_atod), and pc64_modload.c exports it to
+ * modules (C++'s std::stod and friends end there). With quickjs absent the
+ * export is unojs's exact parser instead, held to C's contract where the two
+ * differ: no number at all is 0 with *end at the start, not NaN. Decimal
+ * only; hex and inf/nan spellings parse as no number. */
+double ujs_strtod_impl(const char *s, const char **end);
+double strtod(const char *s, char **end)
+{
+    const char *e = s;
+    double r = ujs_strtod_impl(s, &e);
+    const char *p = s;
+    int digits = 0;
+    while (p < e && !digits) { if (*p >= '0' && *p <= '9') digits = 1; p++; }
+    if (!digits) { e = s; r = 0.0; }
+    if (end) *end = (char *)e;
+    return r;
+}
+
 /* csslib (../csslib, 57k lines of vendored libcss): the second CASCADE,
  * reached only from the uno:engine page. Registering does nothing, so the
  * built-in cascade stays the one that computes styles -- and the status line

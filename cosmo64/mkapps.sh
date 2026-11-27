@@ -126,11 +126,11 @@ office() {          # <name> <uoffice-objs...> -- <unodoc-objs...>
     done
     mod "$name" 1 $objs
 }
-office uoword uochrome uoicons uodlg uobars uofile uow_doc uow_layout \
+office uoword uochrome uoicons uodlg uobars uofile uoapp uow_doc uow_layout \
        -- unodoc ud_cfb ud_doc ud_docw ud_zip ud_xml ud_docx ud_ooxz ud_docxw
-office uocalc uochrome uoicons uodlg uobars uofile uxl_sheet uxl_calc uxl_numfmt \
+office uocalc uochrome uoicons uodlg uobars uofile uoapp uxl_sheet uxl_calc uxl_numfmt \
        -- unodoc ud_cfb ud_xls ud_xlsw ud_ptg ud_ptgc ud_zip ud_xml ud_xlsx ud_ooxz ud_xlsxw
-office uoshow uochrome uoicons uodlg uobars uofile uos_geom uos_model uos_render \
+office uoshow uochrome uoicons uodlg uobars uofile uoapp uos_geom uos_model uos_render \
        -- unodoc ud_cfb ud_ppt ud_pptw ud_escher ud_zip ud_xml ud_pptx ud_ooxz ud_pptxw
 
 # ---- diagnostics (flags 1): not for the card by default ---------------------
