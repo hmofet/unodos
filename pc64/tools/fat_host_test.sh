@@ -48,6 +48,17 @@ if [ "$sz" = "1000000" ]; then
 else
     echo "FH-32     FAIL  mtools sees DATA.BIN as $sz bytes"; fail=1
 fi
+lst=$(MTOOLS_SKIP_CHECK=1 mdir -i "$IMG" "::/" 2>/dev/null)
+b1=$(MTOOLS_SKIP_CHECK=1 mtype -i "$IMG" "::/brand new long name.txt" 2>/dev/null)
+b2=$(MTOOLS_SKIP_CHECK=1 mtype -i "$IMG" "::/brand new long name (2).txt" 2>/dev/null)
+mv=$(MTOOLS_SKIP_CHECK=1 mtype -i "$IMG" "::/Long Folder Name/moved under a long name.log" 2>/dev/null)
+if [ "$b1" = "long body" ] && [ "$b2" = "second" ] && [ "$mv" = "moved" ] && \
+   echo "$lst" | grep -q "Mixed.Txt" && echo "$lst" | grep -q "^lower  *txt"; then
+    echo "FH-35     PASS  mtools reads files created with long names, by those names"
+else
+    echo "$lst"
+    echo "FH-35     FAIL  mtools: '$b1' '$b2' '$mv'"; fail=1
+fi
 if MTOOLS_SKIP_CHECK=1 mdir -i "$IMG" "::/NEW.TMP" >/dev/null 2>&1 || \
    MTOOLS_SKIP_CHECK=1 mdir -i "$IMG" "::/SCRATCH.TMP" >/dev/null 2>&1; then
     echo "FH-33     FAIL  a temp file survived"; fail=1

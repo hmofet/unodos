@@ -188,10 +188,29 @@ static int phase_main(void)
     if (g) uno_fat_close(g);
     check("FH-10", n, "long names resolve case-folded; replace onto a long-named file");
 
-    /* FH-11: a long name cannot be CREATED yet (8.3 only until step 5) */
+    /* FH-11: a long name is CREATED as given (an LFN run and a NAME~N alias),
+     * reopens by its long name in any case, and a second similar name gets
+     * its own alias; mtools reads them back in FH-35 */
     f = uno_fat_open(0, "\\brand new long name.txt", UNO_FO_RDWR | UNO_FO_CREATE);
-    check("FH-11", f == 0, "creating a non-8.3 name is refused, not truncated");
+    n = f && uno_fat_pwrite(f, 0, "long body\n", 10) == 10;
     if (f) uno_fat_close(f);
+    g = uno_fat_open(0, "\\brand new long name (2).txt", UNO_FO_RDWR | UNO_FO_CREATE);
+    n &= g && uno_fat_pwrite(g, 0, "second\n", 7) == 7;
+    if (g) uno_fat_close(g);
+    f = uno_fat_open(0, "\\BRAND NEW LONG NAME.TXT", UNO_FO_READ);
+    n &= f && uno_fat_fsize(f) == 10;
+    if (f) uno_fat_close(f);
+    f = uno_fat_open(0, "\\Mixed.Txt", UNO_FO_RDWR | UNO_FO_CREATE);   /* 8.3 but mixed case */
+    n &= f != 0;
+    if (f) uno_fat_close(f);
+    f = uno_fat_open(0, "\\lower.txt", UNO_FO_RDWR | UNO_FO_CREATE);   /* 8.3, NT case bits */
+    n &= f != 0;
+    if (f) uno_fat_close(f);
+    g = uno_fat_open(0, "\\MOVEME.TMP", UNO_FO_RDWR | UNO_FO_CREATE);
+    n &= g && uno_fat_pwrite(g, 0, "moved\n", 6) == 6;
+    if (g) uno_fat_close(g);
+    n &= uno_fat_replace(0, "\\MOVEME.TMP", "\\Long Folder Name\\moved under a long name.log");
+    check("FH-11", n, "long names are created as given, with distinct aliases");
 
     /* FH-12: the directory iterator gives long names, sizes and dirs */
     d = uno_fat_opendir(0, "");

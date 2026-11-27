@@ -88,7 +88,8 @@ int  uno_fat_rename(int vol, const char *path, const char *newname);
  * handle goes on reading the old bytes until it closes. Every handle on one
  * file shares that file's state, so two handles always agree. Paths may use
  * long names (a component matches a file's long name, case folded, or its
- * 8.3 name); a NEW file needs an 8.3 name until long-name writing lands.
+ * 8.3 name). A new file gets its name as given: a long name is written as a
+ * long-name entry run with a generated NAME~N.EXT alias.
  * FAT32 caps a file at 4 GiB - 1 byte; a write past that fails.
  *
  * A read or write from a task yields between clusters and fails (-1) only if
@@ -96,7 +97,7 @@ int  uno_fat_rename(int vol, const char *path, const char *newname);
  * remount makes every open handle fail; close it and open again. */
 #define UNO_FO_READ   0
 #define UNO_FO_RDWR   1
-#define UNO_FO_CREATE 2          /* with RDWR: create if missing (8.3 name)   */
+#define UNO_FO_CREATE 2          /* with RDWR: create if missing              */
 #define UNO_FO_TRUNC  4          /* with RDWR: empty it                        */
 #define UNO_FO_TEMP   8          /* delete when the last handle closes         */
 typedef struct uno_fat_file uno_fat_file;

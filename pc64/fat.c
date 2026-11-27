@@ -1903,6 +1903,172 @@ static void dir_delete_run(fatvol *v, uint32_t pclus, int fixed, const dirloc *L
     } while (dir_next(&d));
 }
 
+/* ---- creating an entry, long names included ---------------------------------
+ * (Docs/MAMMOTH-PORT-PLAN.md 4.2, step two.) A name that is a clean 8.3 name
+ * in one case gets a single short entry, lower-case flagged with the NT case
+ * bits when it was typed in lower case, as Windows writes it. Anything else
+ * gets the long name in a run of LFN entries ahead of a generated short alias
+ * (NAME~N.EXT, the first N no entry in the folder already uses), with the
+ * alias's checksum in every LFN entry - the layout every FAT reader expects.
+ * The run needs consecutive free slots; a folder without enough grows by a
+ * cluster (FAT16's fixed root cannot, and then the create fails). */
+static int name_needs_lfn(const char *name, uint8_t n83[11], uint8_t *ntcase)
+{
+    int i, up = 0, lo = 0, dot = -1;
+    const char *ext;
+    *ntcase = 0;
+    if (!strict83(name, n83)) return 1;
+    for (i = 0; name[i]; i++) if (name[i] == '.') dot = i;
+    for (i = 0; name[i] && i != dot; i++) { if (name[i] >= 'a' && name[i] <= 'z') lo |= 1; if (name[i] >= 'A' && name[i] <= 'Z') up |= 1; }
+    if (lo && up) return 1;                         /* MixedCase: keep it exactly */
+    if (lo) *ntcase |= 0x08;
+    lo = up = 0;
+    ext = dot >= 0 ? name + dot + 1 : "";
+    for (i = 0; ext[i]; i++) { if (ext[i] >= 'a' && ext[i] <= 'z') lo = 1; if (ext[i] >= 'A' && ext[i] <= 'Z') up = 1; }
+    if (lo && up) return 1;
+    if (lo) *ntcase |= 0x10;
+    return 0;
+}
+
+/* the basis of a short alias: upper case, legal characters, 6 + ~N + 3 */
+static void alias_for(const char *name, unsigned n, uint8_t out[11])
+{
+    static const char bad[] = "\"*+,/:;<=>?[\\]|";
+    const char *dot = strrchr(name, '.');
+    char base[9], tail[8];
+    int b = 0, i, t;
+    memset(out, ' ', 11);
+    for (i = 0; name[i] && (dot == 0 || name + i < dot) && b < 8; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c == ' ' || c == '.') continue;
+        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
+        if (c < 0x20 || c >= 0x7F || strchr(bad, c)) c = '_';
+        base[b++] = (char)c;
+    }
+    if (!b) base[b++] = '_';
+    {   char d[8]; int k = 0;
+        do { d[k++] = (char)('0' + n % 10); n /= 10; } while (n && k < 7);
+        tail[0] = '~'; t = 1;
+        while (k) tail[t++] = d[--k];
+        tail[t] = 0; }
+    if (b > 8 - t) b = 8 - t;
+    for (i = 0; i < b; i++) out[i] = (uint8_t)base[i];
+    for (i = 0; i < t; i++) out[b + i] = (uint8_t)tail[i];
+    if (dot && dot[1]) {
+        int e = 0;
+        for (i = 1; dot[i] && e < 3; i++) {
+            unsigned char c = (unsigned char)dot[i];
+            if (c == ' ' || c == '.') continue;
+            if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
+            if (c < 0x20 || c >= 0x7F || strchr(bad, c)) c = '_';
+            out[8 + e++] = c;
+        }
+    }
+}
+
+/* n consecutive free slots; pos[] gets their (lba, off). 0 if none and the
+ * directory cannot grow. */
+static int dir_alloc_run(fatvol *v, uint32_t pclus, int fixed, int n,
+                         uint64_t *lbas, int *offs)
+{
+    dircur d;
+    int have = 0, ended = 0;
+    dir_open(&d, v, pclus, fixed);
+    if (d.bad) return 0;
+    for (;;) {
+        cline *c = cache_get(v->dev, d.lba);
+        int i;
+        if (!c) return 0;
+        for (i = 0; i < SECT; i += 32) {
+            uint8_t b0 = c->buf[i];
+            if (ended || b0 == 0x00 || b0 == 0xE5) {
+                if (b0 == 0x00) ended = 1;
+                lbas[have] = d.lba; offs[have] = i;
+                if (++have == n) return 1;
+            } else have = 0;
+        }
+        if (!dir_next(&d)) break;
+    }
+    /* out of room: a FAT32 folder (or any subfolder) grows by a cluster */
+    if (fixed) return 0;
+    {
+        uint32_t nc = fat_alloc(v), s, k;
+        if (!nc) return 0;
+        fat_set(v, d.clus, nc);
+        for (s = 0; s < v->sec_per_clus; s++) {
+            cline *cc = cache_get(v->dev, clus_lba(v, nc) + s);
+            if (!cc) return 0;
+            memset(cc->buf, 0, SECT); cache_put(cc);
+        }
+        for (k = 0; have < n && k < v->sec_per_clus * (SECT / 32); k++) {
+            lbas[have] = clus_lba(v, nc) + k / (SECT / 32);
+            offs[have] = (int)(k % (SECT / 32)) * 32;
+            have++;
+        }
+        return have == n;
+    }
+}
+
+/* create a new (empty) entry for `name` in a folder; fills *L. attr 0x20 file
+ * or 0x10 folder. The caller has made sure the name is not taken. */
+static int dir_create_named(fatvol *v, uint32_t pclus, int fixed, const char *name,
+                            uint8_t attr, dirloc *L)
+{
+    uint8_t n83[11], ntcase = 0, sum;
+    uint16_t u[260];
+    uint64_t lbas[21]; int offs[21];
+    int nu = 0, nl = 0, k;
+    if (!name_needs_lfn(name, n83, &ntcase)) {
+        uint64_t el; int eo;
+        if (dir_find(v, pclus, fixed, n83, &el, &eo)) return 0;   /* alias clash */
+    } else {
+        unsigned tries;
+        nu = utf8_to16(name, u, 255);
+        if (nu <= 0) return 0;
+        for (tries = 1; tries < 1000000; tries++) {
+            uint64_t el; int eo;
+            alias_for(name, tries, n83);
+            if (!dir_find(v, pclus, fixed, n83, &el, &eo)) break;
+        }
+        if (tries >= 1000000) return 0;
+        ntcase = 0;
+        nl = (nu + 12) / 13;
+    }
+    if (!dir_alloc_run(v, pclus, fixed, nl + 1, lbas, offs)) return 0;
+    sum = lfn_sum(n83);
+    for (k = 0; k < nl; k++) {                      /* the last part comes first */
+        static const int pos[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+        int seq = nl - k, j;
+        cline *c = cache_get(v->dev, lbas[k]);
+        uint8_t *e;
+        if (!c) return 0;
+        e = c->buf + offs[k];
+        memset(e, 0, 32);
+        e[0] = (uint8_t)(seq | (k == 0 ? 0x40 : 0));
+        e[11] = 0x0F; e[13] = sum;
+        for (j = 0; j < 13; j++) {
+            int at = (seq - 1) * 13 + j;
+            uint16_t ch = at < nu ? u[at] : at == nu ? 0x0000 : 0xFFFF;
+            wr16(e + pos[j], ch);
+        }
+        cache_put(c);
+    }
+    {
+        cline *c = cache_get(v->dev, lbas[nl]);
+        uint8_t *e;
+        if (!c) return 0;
+        e = c->buf + offs[nl];
+        memset(e, 0, 32);
+        memcpy(e, n83, 11);
+        e[11] = attr; e[12] = ntcase;
+        cache_put(c);
+    }
+    L->lba = lbas[nl]; L->off = offs[nl];
+    L->run_lba = lbas[0]; L->run_off = offs[0];
+    cache_sync();
+    return 1;
+}
+
 static void entry_read(fatvol *v, uint64_t lba, int off, uint32_t *first, uint64_t *size, int *isdir)
 {
     cline *c = cache_get(v->dev, lba);
@@ -1948,18 +2114,8 @@ uno_fat_file *uno_fat_open(int vol, const char *path, int mode)
     if (rw && !v->dev->write) return 0;
     if (!resolve_any(v, path, &pclus, &fixed, leaf, sizeof leaf)) return 0;
     if (!dir_find_any(v, pclus, fixed, leaf, &L)) {
-        uint8_t n83[11]; cline *c;
         if (!(rw && (mode & UNO_FO_CREATE))) return 0;
-        if (!strict83(leaf, n83)) return 0;          /* long-name create: step 5 */
-        if (!dir_alloc_slot(v, pclus, fixed, &L.lba, &L.off)) return 0;
-        c = cache_get(v->dev, L.lba);
-        if (!c) return 0;
-        memset(c->buf + L.off, 0, 32);
-        memcpy(c->buf + L.off, n83, 11);
-        c->buf[L.off + 11] = 0x20;
-        cache_put(c);
-        cache_sync();
-        L.run_lba = L.lba; L.run_off = L.off;
+        if (!dir_create_named(v, pclus, fixed, leaf, 0x20, &L)) return 0;
     }
     entry_read(v, L.lba, L.off, &first, &size, &isdir);
     if (isdir) return 0;
@@ -2092,8 +2248,10 @@ static long long node_io(struct fnode *n, uint64_t off, unsigned char *buf,
             if (b == 0 && want >= 2 * SECT) {
                 uint32_t nsec = v->sec_per_clus - s, ncl = 1, last = c;
                 if ((uint64_t)nsec * SECT > want) nsec = (uint32_t)(want / SECT);
-                if (!write && s == 0 && nsec == v->sec_per_clus) {
-                    /* contiguous clusters: one larger read */
+                if (s == 0 && nsec == v->sec_per_clus) {
+                    /* contiguous clusters: one larger transfer, either way.
+                     * Writes matter most: a cluster at a time is 8 sectors on
+                     * a 4 KB-cluster volume, and a big save crawled at that */
                     uint32_t maxcl = FAT_BULK_SEC / v->sec_per_clus;
                     while (ncl < maxcl && (uint64_t)(ncl + 1) * bpc <= want) {
                         uint32_t nx = fat_get(v, last);
@@ -2236,17 +2394,15 @@ int uno_fat_replace(int vol, const char *from, const char *to)
     if (sdir) return 0;
     uno_fat_seq_flush();
     if (!dir_find_any(v, tp, tfx, tleaf, &T)) {
-        /* no target: a move. The new entry needs an 8.3 name until long-name
-         * writing exists (plan step 5). */
-        uint8_t n83[11]; cline *c, *sc; uint8_t ent[32];
-        if (!strict83(tleaf, n83)) return 0;
+        /* no target: a move, to a name of its own (long or 8.3). The new
+         * entry takes the old one's attributes, times, chain and size. */
+        cline *c, *sc; uint8_t ent[32];
         sc = cache_get(v->dev, S.lba); if (!sc) return 0;
         memcpy(ent, sc->buf + S.off, 32);
-        if (!dir_alloc_slot(v, tp, tfx, &T.lba, &T.off)) return 0;
+        if (!dir_create_named(v, tp, tfx, tleaf, ent[11], &T)) return 0;
         c = cache_get(v->dev, T.lba); if (!c) return 0;
-        memcpy(c->buf + T.off, ent, 32);
-        memcpy(c->buf + T.off, n83, 11);
-        c->buf[T.off + 12] = 0;                     /* no NT case bits         */
+        c->buf[T.off + 11] = ent[11];
+        memcpy(c->buf + T.off + 13, ent + 13, 19);
         cache_put(c);
         dir_delete_run(v, sp, sfx, &S);
         if (sn) { sn->elba = T.lba; sn->eoff = T.off; sn->temp = 0; }
