@@ -1677,6 +1677,15 @@ the booted machine.
   `UNO_SPEC_MEM=2048 python3 tools/spectest_qemu.py` to see it pass).
 - **S-FH-09** [auto] (host, FH-30/34) A volume this driver has written is
   clean by `fsck.vfat -n`, FSInfo free count included.
+- **S-FH-10** [auto] On an exFAT disk (attached by `spectest_qemu.py` when
+  `mkfs.exfat` is installed): a long-named file is created, written in
+  pieces and read back under another case; a replace while it is open keeps
+  the reader's bytes; the path API sees the new size; mkdir; readdir.
+  SKIP with `UNO_EXFAT=0` or no such disk.
+- **S-FH-11** [auto] On an NTFS disk filled by `ntfscp`: the file reads back
+  exactly; the volume is not writable and a read-write open fails.
+- **S-FH-12** [auto] (host, after the run) `fsck.exfat -n` finds the exFAT
+  volume the guest wrote clean.
 
 ---
 

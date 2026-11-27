@@ -654,6 +654,15 @@ Decided (arin, 2026-11-27): **one session, in order.** No parallel lanes.
 5. **exFAT read**, **NTFS read**, **exFAT write** (4.3), then long-name
    writing (4.2). No Mammoth changes are expected: the engine and the handle
    API are 64-bit from the start. (Long-name writing landed with step 4.)
+   **BUILT 2026-11-27.** `pc64/STORAGE.md` "exFAT and NTFS". exFAT read and
+   write in one go (`exfat.c`), NTFS read (`ntfs.c`), both behind the handle
+   API through `pc64_fs.c`'s operations tables. As decided: exFAT compiled in
+   by default and out with `UNO_EXFAT=0`, which `tools/mkrelease.sh` now
+   requires of a published image; NTFS always on. Checked on the host against
+   images made and read back by other implementations (including a file at
+   4.5 GiB on exFAT and a sparse 5 GiB one on NTFS), and in SPECTEST on
+   attached exFAT and NTFS disks. Not done: TexFAT, NTFS compression, the
+   installer offering an exFAT data volume (no change asked of it yet).
 
 Each step lands on `master` with its own gate before the next begins, so
 `master` stays green and every step is useful on its own. Steps 1 to 3 are not

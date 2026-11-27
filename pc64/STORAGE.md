@@ -138,12 +138,38 @@ anything that streams. How it is built, in `fat.c`:
 Limits: FAT32 caps a file at 4 GiB - 1 byte (exFAT is plan step 5); 512-byte
 sectors only, as before.
 
+## exFAT and NTFS (2026-11-27)
+
+Two more native filesystems behind the same handle API (`pc64_fs.c` gives
+each an operations table; `uno_fs_kind` reports 3 and 4), found on any disk by
+`partwalk.c` (GPT, MBR, or a whole-disk volume):
+
+- **exFAT, read and write** (`exfat.c`, `exfat.h`), for files of 4 GiB and
+  more and for the large sticks that come formatted with it. Long names (the
+  only kind exFAT has), the allocation bitmap, the up-case table and name
+  hashes, contiguous (NoFatChain) files kept contiguous while the next
+  cluster is free and converted to a FAT chain when it is not, folders that
+  grow, and the same open-file rules as FAT (replace and remove while open,
+  per-file task reads). **Built only with `UNO_EXFAT` (default on)**; the
+  published images are built `UNO_EXFAT=0`, and `tools/mkrelease.sh` refuses a
+  kernel carrying the driver's marker. Why: `docs/MAMMOTH-PORT-PLAN.md` 4.3.
+  Not done: TexFAT (a second FAT) and the volume-dirty flag.
+- **NTFS, read-only** (`ntfs.c`, `ntfs.h`), always built: MFT records with
+  their fixups, run lists (fragmented and sparse files), attribute lists,
+  resident data, directory indexes with their blocks and bitmap, long names.
+  Compressed and encrypted files do not open. A save goes to another volume.
+
 ## Verifying (headless)
 
 - `sh tools/fat_host_test.sh`: the handle layer on the host against real
   FAT32 images made by `mkfs.vfat` (seeded with long names by mtools), graded
   by `fsck.vfat` and by reading the results back with mtools; past 2 GiB on a
   sparse 4.5 GiB image. In the merge gate.
+- `sh tools/exfat_host_test.sh` and `sh tools/ntfs_host_test.sh`: images from
+  `mkfs.exfat` and `mkntfs`, seeded and read back through other
+  implementations (the kernel's or FUSE's exFAT, ntfs-3g), `fsck.exfat`; a
+  file at 4.5 GiB on exFAT, a sparse 5 GiB file and an 800-fragment file on
+  NTFS. Both in the merge gate (they skip without sudo for the loop mount).
 - SPECTEST `S-FH` (storage area): the same calls on the booted machine's
   disk, from tasks, and the heap's growth (`UNO_SPEC_MEM=2048` to see it in
   QEMU).
