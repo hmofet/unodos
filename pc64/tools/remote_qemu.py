@@ -246,6 +246,11 @@ def boot_qemu():
         "-device", "e1000,netdev=n0",
         "-display", "none",
     ]
+    # URC_KVM=1: hardware virtualisation where the host has /dev/kvm. Off by
+    # default so every gate keeps the machine it always had; a long run (a
+    # multi-gigabyte save, tools/mammoth_urc.py) is many times faster with it.
+    if os.environ.get("URC_KVM"):
+        cmd += ["-enable-kvm"]
     if os.environ.get("URC_DBGCON"):
         cmd += ["-debugcon", "file:" + os.environ["URC_DBGCON"],
                 "-global", "isa-debugcon.iobase=0x402"]
