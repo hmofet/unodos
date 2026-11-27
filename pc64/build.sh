@@ -178,9 +178,17 @@ if [ "$1" != "legacy" ]; then
     # and harnesses say BROWSER_ENGINE=uw to mean "boot with the engine", and
     # because the flow painter remains the default.
     if [ "${BROWSER_ENGINE:-}" = "uw" ]; then UCF="$UCF -DUW_ENGINE"; fi
-    for f in pc64_fetch pc64_cookie pc64_cache webjs fb mac_compat pc64_libc pc64_io pc64_pci uno_devmgr pc64_math pc64_fs blkdev ahci nvme sdhci ide fat unostorage hid_kbd uno_binds i2c_hid xhci usbio usbboot usbmsc usbhid detachgate unovirt hv_svm hv_vmx unovdev unoamp_out unoamp_in unoamp_skin unoamp_vis unoamp_dsp unoamp_enc unoamp_mod unoamp_app unoamp_ui pc64_mtrr ax88179 rtl8152 iwlwifi rtwifi mrvlwifi wifi_wpa wifi_sae uefi_main bios_entry pc64_native pc64_uui pc64_uui_apps pc64_write pc64_files pc64_music pc64_clock pc64_media pc64_modload pc64_games js pc64_http pc64_font pc64_browser pc64_icons pc64_qoi pc64_pkg e1000 e1000e igb r8169 net netdisc tls tls_entropy tls_ca acpi_host installer snd_pcm snd_mus hdaudio ac97 unosecure unoscript unoscript_path pc64_accounts unoauto unoauto_compat unoauto_gate unoauto_probe unoauto_remote unoauto_serial unoauto_screen ed25519 unossh_wire unossh unossh_auth unossh_store unossh_cmd sshapp_ui unolog unovdev_pc hv_phases unovdev_net unovirt_mgr unostream unoterm unoxfer unoxfer_local unoxfer_scp unoxfer_http unoxfer_tftp unoxfer_job unoxfer_cmd xferapp_ui; do
+    for f in pc64_fetch pc64_cookie pc64_cache webjs fb mac_compat pc64_libc pc64_io pc64_pci uno_devmgr pc64_math pc64_fs blkdev ahci nvme sdhci ide fat unostorage hid_kbd uno_binds i2c_hid xhci usbio usbboot usbmsc usbhid detachgate unovirt hv_svm hv_vmx unovdev unoamp_out unoamp_in unoamp_skin unoamp_vis unoamp_dsp unoamp_enc unoamp_mod unoamp_app unoamp_ui pc64_mtrr ax88179 rtl8152 iwlwifi rtwifi mrvlwifi wifi_wpa wifi_sae uefi_main bios_entry pc64_native pc64_uui pc64_uui_apps pc64_write pc64_files pc64_music pc64_clock pc64_media pc64_modload pc64_games js pc64_http pc64_font pc64_browser pc64_icons pc64_qoi pc64_pkg e1000 e1000e igb r8169 net netdisc tls tls_entropy tls_ca acpi_host installer snd_pcm snd_mus hdaudio ac97 unosecure unoscript unoscript_path pc64_accounts unoauto unoauto_compat unoauto_gate unoauto_probe unoauto_remote unoauto_serial unoauto_screen ed25519 unossh_wire unossh unossh_auth unossh_store unossh_cmd sshapp_ui unolog unovdev_pc hv_phases unovdev_net unovirt_mgr unostream unoterm unoxfer unoxfer_local unoxfer_scp unoxfer_http unoxfer_tftp unoxfer_job unoxfer_cmd xferapp_ui pc64_tasks; do
         pc "$CC" $UCF $DBGSAN -c -o "build/$f.o" "$f.c"; OBJS="$OBJS build/$f.o"
     done
+    # unosched: the task tier - cooperative tasks on their own stacks, and the
+    # locks that go with them (../unosched/uno_task.h).  Portable C plus one
+    # context switch per calling convention; pc64_tasks.c above is this
+    # machine's half (memory, the TSC clock, the two places the shell gives
+    # tasks time).  Its host oracle is `sh unosched/build.sh`, which gate.sh
+    # runs with the mingw variant REQUIRED, because that variant is this
+    # object code.
+    pc "$CC" $UCF $DBGSAN -c -o "build/uno_task.o" "../unosched/uno_task.c"; OBJS="$OBJS build/uno_task.o"
     # unojs: the JavaScript engine, its own subsystem (unojs/UNOJS.md).  Plain
     # portable C99 with NO OS dependency and NO libm - it carries its own
     # double-precision math because pc64's is float-only and the number

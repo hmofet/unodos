@@ -102,6 +102,14 @@ hosttest ./build/fetch_test.exe
 step "key binding host gate"
 hosttest sh tools/binds_test.sh
 
+# The task tier: the scheduler, its locks and - the part nothing else here can
+# check - the context switch.  The mingw variant is REQUIRED rather than
+# skippable because it is built from the same source into the same calling
+# convention as build/uno_task.o: it is this kernel's switch, run under wine.
+# SPECTEST's S-TSK checks then cover what only the booted machine can show.
+step "unosched host oracle (task tier, three calling conventions)"
+hosttest sh -c 'cd .. && UNO_TASK_REQUIRE=mingw sh unosched/build.sh'
+
 step "unonet TLS host gates"
 hosttest sh tools/tls_entropy_test.sh
 hosttest sh tools/tls_conc_test.sh
