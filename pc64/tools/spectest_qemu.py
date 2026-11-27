@@ -69,7 +69,11 @@ def build_disk():
 def run():
     sh(["cp", OVMF_VARS, VARS])
     q = subprocess.Popen([
-        "qemu-system-x86_64", "-machine", "q35", "-m", "256", "-cpu", "max",
+        # UNO_SPEC_MEM (MiB) raises the guest's RAM: at the default 256 the
+        # firmware leaves too little free for the heap to grow, so S-FH-08
+        # SKIPs; `UNO_SPEC_MEM=2048` exercises that path.
+        "qemu-system-x86_64", "-machine", "q35",
+        "-m", os.environ.get("UNO_SPEC_MEM", "256"), "-cpu", "max",
         "-drive", "if=pflash,format=raw,readonly=on,file=" + OVMF_CODE,
         "-drive", "if=pflash,format=raw,file=" + VARS,
         "-drive", "format=raw,file=" + DISK,

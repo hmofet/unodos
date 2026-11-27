@@ -1642,6 +1642,42 @@ here are the ones only the booted machine can show.
   NOT open modal UI themselves.
 
 
+
+---
+
+## S-FH, files by handle (`fat.c`, `pc64_fs.c`) and the heap's first step
+
+The FAT layer's own contracts (FH-01..34) run on the host against real
+FAT32 images and are graded by `fsck.vfat` and mtools
+(`tools/fat_host_test.sh`, in the merge gate): pieces, unaligned overwrites,
+holes, truncate, two handles agreeing, replace and remove while open,
+delete-on-close, long names in lookup and listing, refusing a long name it
+cannot create, the free count, the cluster map, offsets past 2 GiB, the
+4 GiB - 1 ceiling, and a clean `fsck` afterwards. The contracts below need
+the booted machine.
+
+- **S-FH-01** [auto] On a writable native FAT volume: create, write in
+  uneven pieces, read back the same bytes, size, truncate, sync; a fresh open
+  (any letter case) and the path API both see the new size.
+- **S-FH-02** [auto] A far seek reads the right bytes.
+- **S-FH-03** [auto] `uno_fs_replace` while the target is open: the open
+  handle keeps the old bytes and size; the path now names the new contents;
+  the source name is gone and a TEMP source is not deleted by its close.
+- **S-FH-04** [auto] A handle read from a task returns the same bytes as on
+  the main flow, and a write to ANOTHER file while it is paused does not
+  fail it.
+- **S-FH-05** [auto] Truncating the file under a paused task read fails
+  that read with -1.
+- **S-FH-06** [auto] `uno_fs_readdir` lists the file with its size.
+- **S-FH-07** [auto] `uno_fs_free_bytes` is known, and moves by about the
+  size of an allocation.
+- **S-FH-08** [auto] When the firmware had the memory, the heap grew past
+  its fixed 32 MB and a block larger than the old arena can be had. SKIP on
+  a BIOS boot or a machine with too little free (QEMU at 256 MB; run
+  `UNO_SPEC_MEM=2048 python3 tools/spectest_qemu.py` to see it pass).
+- **S-FH-09** [auto] (host, FH-30/34) A volume this driver has written is
+  clean by `fsck.vfat -n`, FSInfo free count included.
+
 ---
 
 ## S-CXX, C++ modules and module failure (`../unocxx`, `uno_modfail.h`)

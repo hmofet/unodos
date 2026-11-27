@@ -115,6 +115,9 @@ hosttest sh tools/binds_test.sh
 # skippable because it is built from the same source into the same calling
 # convention as build/uno_task.o: it is this kernel's switch, run under wine.
 # SPECTEST's S-TSK checks then cover what only the booted machine can show.
+step "FAT file handles against real FAT32 images (fsck.vfat + mtools)"
+hosttest sh tools/fat_host_test.sh
+
 step "unosched host oracle (task tier, three calling conventions)"
 hosttest sh -c 'cd .. && UNO_TASK_REQUIRE=mingw sh unosched/build.sh'
 

@@ -739,6 +739,150 @@ static void test_cxx(void)
     }
 }
 
+
+unsigned long long uno_heap_grown(void);           /* uefi_main.c       */
+unsigned long long uno_mem_free_bytes(void);       /* pc64_libc.c       */
+/* ===================================================================== FH
+ * S-FH: files by handle (pc64_fs.h) on the booted machine's own disk, and
+ * the heap's first step. The FAT layer's contracts are proved on the host
+ * against real images (tools/fat_host_test.sh, FH-01..34, graded by
+ * fsck.vfat and mtools); these are the ones that need the running system:
+ * the native block path, tasks, and the memory the firmware handed over. */
+static unsigned char fh_pat(unsigned long long o) { return (unsigned char)((o * 2654435761u) >> 11); }
+
+typedef struct { uno_file *f; unsigned char *buf; long want, got; } FhRead;
+static void fh_task_read(void *a)
+{
+    FhRead *r = (FhRead *)a;
+    r->got = uno_fs_pread(r->f, 0, r->buf, r->want);
+}
+
+static void test_handles(void)
+{
+    int nv = uno_fs_volumes(), v = -1, i;
+    const long N = 600 * 1024;
+    unsigned char *a = 0, *b = 0;
+    uno_file *f, *g;
+    for (i = 1; i < nv; i++) if (uno_fs_kind(i) == 1 && uno_fs_writable(i)) { v = i; break; }
+    if (v < 0) {
+        for (i = 1; i <= 7; i++) { char id[12]; snprintf(id, sizeof id, "S-FH-%02d", i);
+                                   SKIP(id, "no writable native FAT volume"); }
+        goto heap;
+    }
+    a = (unsigned char *)malloc((unsigned long)N); b = (unsigned char *)malloc((unsigned long)N);
+    if (!a || !b) {
+        for (i = 1; i <= 7; i++) { char id[12]; snprintf(id, sizeof id, "S-FH-%02d", i);
+                                   SKIP(id, "no memory for the buffers"); }
+        goto heap;
+    }
+    for (i = 0; i < N; i++) a[i] = fh_pat((unsigned long long)i);
+    uno_fs_remove(v, "FHTEST.BIN"); uno_fs_remove(v, "FHTEST.TMP");
+
+    /* S-FH-01: create, write in uneven pieces, read back, size, truncate */
+    f = uno_fs_open(v, "FHTEST.BIN", UNO_O_RDWR | UNO_O_CREATE);
+    {   long done = 0, step = 70001; int ok = f != 0;
+        while (ok && done < N) {
+            long k = N - done < step ? N - done : step;
+            ok = uno_fs_pwrite(f, (unsigned long long)done, a + done, k) == k;
+            done += k;
+        }
+        ok = ok && uno_fs_fsize(f) == N && uno_fs_pread(f, 0, b, N) == N && !memcmp(a, b, (size_t)N);
+        ok = ok && uno_fs_ftruncate(f, 500000) && uno_fs_fsize(f) == 500000 && uno_fs_fsync(f);
+        if (f) uno_fs_close(f);
+        f = uno_fs_open(v, "fhtest.bin", UNO_O_READ);
+        ok = ok && f && uno_fs_fsize(f) == 500000 && uno_fs_size(v, "FHTEST.BIN") == 500000;
+        CHECK("S-FH-01", ok); }
+
+    /* S-FH-02: a far seek reads the right bytes (the cluster map, live) */
+    {   unsigned char t[16]; int k, ok = f && uno_fs_pread(f, 499990, t, 16) == 10;
+        for (k = 0; ok && k < 10; k++) if (t[k] != a[499990 + k]) ok = 0;
+        ok = ok && uno_fs_pread(f, 3, t, 4) == 4 && t[0] == a[3];
+        CHECK("S-FH-02", ok); }
+
+    /* S-FH-03: replace while open: the open handle keeps the old bytes */
+    g = uno_fs_open(v, "FHTEST.TMP", UNO_O_RDWR | UNO_O_CREATE | UNO_O_TEMP);
+    {   int ok = g && uno_fs_pwrite(g, 0, "new contents", 12) == 12 && uno_fs_fsync(g);
+        ok = ok && uno_fs_replace(v, "FHTEST.TMP", "FHTEST.BIN");
+        if (g) uno_fs_close(g);
+        ok = ok && f && uno_fs_fsize(f) == 500000 && uno_fs_pread(f, 0, b, 500000) == 500000 &&
+             !memcmp(a, b, 500000);
+        ok = ok && uno_fs_size(v, "FHTEST.BIN") == 12 && uno_fs_size(v, "FHTEST.TMP") < 0;
+        CHECK("S-FH-03", ok); }
+    if (f) uno_fs_close(f);
+
+    /* S-FH-04: a read from a task yields between clusters and returns the same
+     * bytes; and a write to ANOTHER file while it is paused does not fail it
+     * (the handle knows its own file - the old path-based read gives up on any
+     * write to the volume, S-TSK-09) */
+    f = uno_fs_open(v, "FHTEST.BIN", UNO_O_RDWR | UNO_O_TRUNC);
+    {   int ok = f && uno_fs_pwrite(f, 0, a, N) == N && uno_fs_fsync(f);
+        FhRead r; uno_task *t; unsigned long sw0; int spins = 0;
+        r.f = f; r.buf = b; r.want = N; r.got = -2;
+        memset(b, 0, (size_t)N);
+        sw0 = tk_switches("fh read");
+        t = ok ? uno_task_spawn(fh_task_read, &r, 0, "fh read") : 0;
+        if (t) {
+            uno_sched_run(0);                         /* one slice: it pauses   */
+            uno_fs_write(v, "FHOTHER.TXT", (const unsigned char *)"x", 1);
+            while (!uno_task_done(t) && ++spins < 100000) uno_sched_run(2000);
+            sw0 = tk_switches("fh read") - sw0;
+            uno_task_join(t);
+        }
+        uno_fs_remove(v, "FHOTHER.TXT");
+        if (!t) BAD("S-FH-04", "no task");
+        else if (r.got != N) BAD("S-FH-04", "the task read %ld of %ld", r.got, N);
+        else if (memcmp(a, b, (size_t)N)) BAD("S-FH-04", "a sliced read returned different bytes");
+        else OK("S-FH-04");
+        (void)sw0; }
+
+    /* S-FH-05: truncating the file under a paused reader fails that read */
+    {   FhRead r; uno_task *t; int spins = 0;
+        r.f = f; r.buf = b; r.want = N; r.got = -2;
+        t = f ? uno_task_spawn(fh_task_read, &r, 0, "fh read") : 0;
+        if (t) {
+            uno_sched_run(0);
+            if (!uno_task_done(t)) uno_fs_ftruncate(f, 1000);
+            while (!uno_task_done(t) && ++spins < 100000) uno_sched_run(2000);
+            uno_task_join(t);
+        }
+        if (!t) BAD("S-FH-05", "no task");
+        else if (r.got == N) SKIP("S-FH-05", "the read finished in one slice; nothing to test");
+        else CHECK("S-FH-05", r.got == -1); }
+    if (f) uno_fs_close(f);
+
+    /* S-FH-06: the directory iterator sees the file, with its size */
+    {   uno_dir *d = uno_fs_opendir(v, "");
+        uno_dirent e; int seen = 0;
+        while (d && uno_fs_readdir(d, &e))
+            if (!strcmp(e.name, "FHTEST.BIN") || !strcmp(e.name, "fhtest.bin")) seen = e.size == 1000 ? 2 : 1;
+        if (d) uno_fs_closedir(d);
+        CHECK("S-FH-06", seen == 2); }
+
+    /* S-FH-07: free space is known and moves with an allocation */
+    {   long long f0 = uno_fs_free_bytes(v), f1;
+        uno_file *h = uno_fs_open(v, "FHTEST.BIN", UNO_O_RDWR);
+        int ok = h && uno_fs_pwrite(h, 0, a, N) == N;
+        if (h) uno_fs_close(h);
+        f1 = uno_fs_free_bytes(v);
+        ok = ok && f0 > 0 && f1 < f0 && f0 - f1 >= N - 65536 && f0 - f1 <= N + 65536;
+        CHECK("S-FH-07", ok); }
+    uno_fs_remove(v, "FHTEST.BIN");
+
+heap:
+    free(a); free(b);
+    /* S-FH-08: the heap grew past its fixed 32 MB when the firmware had the
+     * memory, and a block bigger than the old arena can be had */
+    {   unsigned long long grown = uno_heap_grown();
+        if (!grown) SKIP("S-FH-08", "no extra region (BIOS boot, or a small machine)");
+        else {
+            void *big = grown >= (64ull << 20) ? malloc(40u << 20) : 0;
+            int ok = uno_mem_free_bytes() > (32ull << 20) &&
+                     (grown < (64ull << 20) || big != 0);
+            free(big);
+            CHECK("S-FH-08", ok);
+        } }
+}
+
 /* ====================================================================== JS */
 static void test_js(void)
 {
@@ -1674,6 +1818,7 @@ SP_SUITE(sp_editor,   test_editor(*(int *)ctx))
 SP_SUITE(sp_music,    test_music(*(int *)ctx))
 SP_SUITE(sp_studio,   test_studio(*(int *)ctx))
 SP_SUITE(sp_cxx,      test_cxx())
+SP_SUITE(sp_handles,  test_handles())
 SP_SUITE(sp_wifistore,test_wifistore())
 SP_SUITE(sp_net,      test_net())
 SP_SUITE(sp_netlive,  test_netlive())
@@ -1687,6 +1832,7 @@ static void sp_register(void)
     did = 1;
     unoauto_test_register("storage",     "spec:fat",         sp_fat);
     unoauto_test_register("storage",     "spec:wifistore",   sp_wifistore);
+    unoauto_test_register("storage",     "spec:handles",     sp_handles);
     unoauto_test_register("system",      "spec:libc",        sp_libc);
     unoauto_test_register("system",      "spec:font",        sp_font);
     unoauto_test_register("system",      "spec:js",          sp_js);
