@@ -82,3 +82,43 @@ void pc64_tasks_idle_ms(int ms)
     }
     uno_pc64_delay_ms(ms);
 }
+
+/* ---- the clocks a module reads ----------------------------------------------
+ * Exported (pc64_modload.c) for unocxx's std::chrono and timed waits, and for
+ * any module that wants better than uno_dbg_uptime_ms. Both come from the TSC
+ * the scheduler already uses; the wall clock is anchored to the RTC once, on
+ * its first read, and runs on the TSC after that, so it never steps backwards
+ * between two reads in one boot. */
+
+/* monotonic microseconds; 0 only before the TSC is calibrated */
+unsigned long long uno_time_us(void) { return uno_task_plat_now_us(); }
+
+static long long days_from_civil(int y, int m, int d)    /* Hinnant, m 1-12 */
+{
+    long long era, yoe, doy, doe;
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;                   /* since 1970-01-01 */
+}
+
+/* microseconds since 1970-01-01 00:00 by the RTC (which is taken as UTC, as
+ * the Clock app does); 0 with a dead CMOS */
+unsigned long long uno_time_wall_us(void)
+{
+    static unsigned long long base_wall, base_mono;
+    unsigned long long mono = uno_task_plat_now_us();
+    if (!base_wall || !mono) {
+        int y, mo, d, h, mi, s;
+        unsigned long long w;
+        /* uno_native_rtc_read returns 1 on SUCCESS (pc64_native.h) */
+        if (!uno_native_rtc_read(&y, &mo, &d, &h, &mi, &s)) return 0;
+        w = (unsigned long long)(days_from_civil(y, mo, d) * 86400ll +
+                                 h * 3600ll + mi * 60ll + s) * 1000000ull;
+        if (!mono) return w;                       /* no TSC yet: RTC only   */
+        base_wall = w; base_mono = mono;
+    }
+    return base_wall + (mono - base_mono);
+}
