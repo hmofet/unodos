@@ -418,3 +418,346 @@ int uno_fs_pref_vol(void)
     for (v = 1; v < n; v++) if (uno_fs_writable(v)) return v;
     return (n > 0 && uno_fs_writable(0)) ? 0 : -1;
 }
+
+/* ===========================================================================
+ * Files by handle (pc64_fs.h). Added 2026-11-27 for the Mammoth port, and
+ * for every app that streams: the media players' seeks, a download written as
+ * it arrives, an installer copy that need not hold a whole file.
+ *
+ * Each volume kind answers through a table of operations. The calls above
+ * still switch on the kind in every function, and keep doing so; the handle
+ * calls go through `uno_fsops`, so a new filesystem (exFAT, NTFS, plan step 5)
+ * arrives as one more table, not as one more arm in every switch.
+ *
+ *   native FAT     everything (fat.h "Files by handle")
+ *   RAM disk       read and write handles over a private copy, written back at
+ *                  fsync/close. No replace, no remove, no TEMP: the RAM disk
+ *                  has no delete. Two handles on one RAM file do not share.
+ *   firmware SFS   read-only handles, while boot services last
+ *
+ * OWNERSHIP. A handle records the address of the code that opened it, so a
+ * module that fails or is unloaded has its handles closed for it
+ * (uno_fs_close_range, called by the shell and the loader).
+ * ======================================================================== */
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+typedef struct uno_fsops {
+    void     *(*open)(int idx, const char *path, int mode);
+    void      (*close)(void *h);
+    long long (*fsize)(void *h);
+    long      (*pread)(void *h, unsigned long long off, void *buf, long n);
+    long      (*pwrite)(void *h, unsigned long long off, const void *buf, long n);
+    int       (*ftruncate)(void *h, unsigned long long size);
+    int       (*fsync)(void *h);
+    int       (*replace)(int idx, const char *from, const char *to);
+    int       (*remove)(int idx, const char *path);
+    long long (*free_bytes)(int idx);
+    void     *(*opendir)(int idx, const char *path);
+    int       (*readdir)(void *d, uno_dirent *out);
+    void      (*closedir)(void *d);
+} uno_fsops;
+
+struct uno_file { const uno_fsops *ops; void *h; const void *owner; struct uno_file *next; };
+struct uno_dir  { const uno_fsops *ops; void *d; const void *owner; struct uno_dir *next; };
+static struct uno_file *g_files;
+static struct uno_dir  *g_dirs;
+
+/* ---- native FAT ------------------------------------------------------------- */
+static void *fo_open(int i, const char *p, int m) { return uno_fat_open(i, p, m); }
+static void  fo_close(void *h) { uno_fat_close((uno_fat_file *)h); }
+static long long fo_fsize(void *h) { return uno_fat_fsize((uno_fat_file *)h); }
+static long  fo_pread(void *h, unsigned long long o, void *b, long n) { return uno_fat_pread((uno_fat_file *)h, o, b, n); }
+static long  fo_pwrite(void *h, unsigned long long o, const void *b, long n) { return uno_fat_pwrite((uno_fat_file *)h, o, b, n); }
+static int   fo_trunc(void *h, unsigned long long s) { return uno_fat_ftruncate((uno_fat_file *)h, s); }
+static int   fo_sync(void *h) { return uno_fat_fsync((uno_fat_file *)h); }
+static void *fo_opendir(int i, const char *p) { return uno_fat_opendir(i, p); }
+static int   fo_readdir(void *d, uno_dirent *o)
+{
+    uno_fat_dirent e;
+    if (!uno_fat_readdir((uno_fat_dir *)d, &e)) return 0;
+    memcpy(o->name, e.name, sizeof o->name);
+    o->size = e.size; o->is_dir = e.is_dir; o->mtime = e.mtime;
+    return 1;
+}
+static void  fo_closedir(void *d) { uno_fat_closedir((uno_fat_dir *)d); }
+static const uno_fsops k_fat_ops = {
+    fo_open, fo_close, fo_fsize, fo_pread, fo_pwrite, fo_trunc, fo_sync,
+    uno_fat_replace, uno_fat_remove, uno_fat_free_bytes,
+    fo_opendir, fo_readdir, fo_closedir
+};
+
+/* ---- RAM disk ------------------------------------------------------------------ */
+typedef struct { char name[32]; unsigned char *buf; long len, cap; int rw, dirty; } ramh;
+static const char *base_name(const char *p)
+{
+    const char *b = p;
+    for (; *p; p++) if (*p == '\\' || *p == '/') b = p + 1;
+    return b;
+}
+static void *ro_open(int i, const char *p, int m)
+{
+    ramh *h; long n;
+    const char *nm = base_name(p);
+    (void)i;
+    if ((m & UNO_O_TEMP) || strlen(nm) >= sizeof h->name) return 0;
+    n = uno_ramfs_size(nm);
+    if (n < 0 && !((m & UNO_O_RDWR) && (m & UNO_O_CREATE))) return 0;
+    h = (ramh *)calloc(1, sizeof *h);
+    if (!h) return 0;
+    strcpy(h->name, nm);
+    h->rw = (m & UNO_O_RDWR) != 0;
+    if (n > 0 && !(h->rw && (m & UNO_O_TRUNC))) {
+        h->buf = (unsigned char *)malloc((size_t)n);
+        if (!h->buf || uno_ramfs_read(nm, h->buf, n) != n) { free(h->buf); free(h); return 0; }
+        h->len = h->cap = n;
+    }
+    if (n < 0 || (h->rw && (m & UNO_O_TRUNC))) h->dirty = 1;
+    return h;
+}
+static int ro_sync(void *v)
+{
+    ramh *h = (ramh *)v;
+    if (!h->rw || !h->dirty) return 1;
+    if (!uno_ramfs_write(h->name, h->buf ? h->buf : (const unsigned char *)"", h->len)) return 0;
+    h->dirty = 0;
+    return 1;
+}
+static void ro_close(void *v) { ramh *h = (ramh *)v; ro_sync(h); free(h->buf); free(h); }
+static long long ro_fsize(void *v) { return ((ramh *)v)->len; }
+static long ro_pread(void *v, unsigned long long o, void *b, long n)
+{
+    ramh *h = (ramh *)v;
+    if (n < 0) return -1;
+    if (o >= (unsigned long long)h->len) return 0;
+    if ((unsigned long long)n > (unsigned long long)h->len - o) n = (long)(h->len - (long)o);
+    memcpy(b, h->buf + o, (size_t)n);
+    return n;
+}
+static int ro_grow(ramh *h, long size)
+{
+    if (size > h->cap) {
+        long c = h->cap ? h->cap : 4096;
+        unsigned char *nb;
+        while (c < size) { if (c > 0x3FFFFFFF) return 0; c *= 2; }
+        nb = (unsigned char *)realloc(h->buf, (size_t)c);
+        if (!nb) return 0;
+        memset(nb + h->cap, 0, (size_t)(c - h->cap));
+        h->buf = nb; h->cap = c;
+    }
+    if (size > h->len) { memset(h->buf + h->len, 0, (size_t)(size - h->len)); h->len = size; }
+    return 1;
+}
+static long ro_pwrite(void *v, unsigned long long o, const void *b, long n)
+{
+    ramh *h = (ramh *)v;
+    if (!h->rw || n < 0 || o + (unsigned long long)n > 0x7FFFFFFFull) return -1;
+    if (!ro_grow(h, (long)o + n)) return -1;
+    memcpy(h->buf + o, b, (size_t)n);
+    h->dirty = 1;
+    return n;
+}
+static int ro_trunc(void *v, unsigned long long s)
+{
+    ramh *h = (ramh *)v;
+    if (!h->rw || s > 0x7FFFFFFFull) return 0;
+    if ((long)s > h->len) { if (!ro_grow(h, (long)s)) return 0; }
+    else h->len = (long)s;
+    h->dirty = 1;
+    return 1;
+}
+static int  ro_noop2(int i, const char *a, const char *b) { (void)i; (void)a; (void)b; return 0; }
+static int  ro_noop1(int i, const char *a) { (void)i; (void)a; return 0; }
+static long long ro_free(int i) { (void)i; return -1; }
+typedef struct { int i, n; } ramd;
+static void *ro_opendir(int i, const char *p)
+{
+    ramd *d;
+    (void)i;
+    if (p && p[0] && !((p[0] == '\\' || p[0] == '/') && !p[1])) return 0;   /* flat */
+    d = (ramd *)calloc(1, sizeof *d);
+    if (d) d->n = uno_ramfs_count();
+    return d;
+}
+static int ro_readdir(void *v, uno_dirent *o)
+{
+    ramd *d = (ramd *)v;
+    if (d->i >= d->n) return 0;
+    memset(o, 0, sizeof *o);
+    uno_ramfs_name(d->i++, o->name, (int)sizeof o->name);
+    o->size = (unsigned long long)uno_ramfs_size(o->name);
+    return 1;
+}
+static void ro_closedir(void *d) { free(d); }
+static const uno_fsops k_ram_ops = {
+    ro_open, ro_close, ro_fsize, ro_pread, ro_pwrite, ro_trunc, ro_sync,
+    ro_noop2, ro_noop1, ro_free, ro_opendir, ro_readdir, ro_closedir
+};
+
+/* ---- firmware Simple File System: read-only ---------------------------------- */
+typedef struct { int idx; char path[128]; long long size; } fwh;
+static void *fw_open(int i, const char *p, int m)
+{
+    fwh *h; long n;
+    if (m & (UNO_O_RDWR | UNO_O_TEMP) || strlen(p) >= sizeof h->path) return 0;
+    n = uno_efifs_size(i, p);
+    if (n < 0) return 0;
+    h = (fwh *)calloc(1, sizeof *h);
+    if (!h) return 0;
+    h->idx = i; strcpy(h->path, p); h->size = n;
+    return h;
+}
+static void fw_close(void *h) { free(h); }
+static long long fw_fsize(void *h) { return ((fwh *)h)->size; }
+static long fw_pread(void *v, unsigned long long o, void *b, long n)
+{
+    fwh *h = (fwh *)v;
+    if (uno_pc64_detached()) return -1;
+    if (o >= (unsigned long long)h->size) return 0;
+    if (o > 0x7FFFFFFFull) return -1;
+    return uno_efifs_read_at(h->idx, h->path, (long)o, (unsigned char *)b, n);
+}
+static long fw_pwrite(void *h, unsigned long long o, const void *b, long n) { (void)h; (void)o; (void)b; (void)n; return -1; }
+static int  fw_trunc(void *h, unsigned long long s) { (void)h; (void)s; return 0; }
+static int  fw_sync(void *h) { (void)h; return 1; }
+typedef struct { char (*names)[32]; int i, n, idx; char dir[96]; } fwd;
+static void *fw_opendir(int i, const char *p)
+{
+    fwd *d = (fwd *)calloc(1, sizeof *d);
+    if (!d) return 0;
+    d->names = (char (*)[32])malloc(256 * 32);
+    if (!d->names) { free(d); return 0; }
+    d->idx = i;
+    if (p && p[0] && strlen(p) < sizeof d->dir) strcpy(d->dir, p);
+    d->n = d->dir[0] ? uno_efifs_snapshot_dir(i, d->dir, d->names, 256)
+                     : uno_efifs_snapshot(i, d->names, 256);
+    if (d->n > 256) d->n = 256;
+    return d;
+}
+static int fw_readdir(void *v, uno_dirent *o)
+{
+    fwd *d = (fwd *)v;
+    char path[160];
+    long sz;
+    if (d->i >= d->n) return 0;
+    memset(o, 0, sizeof *o);
+    memcpy(o->name, d->names[d->i], 32); o->name[31] = 0;
+    d->i++;
+    snprintf(path, sizeof path, "%s%s%s", d->dir, d->dir[0] ? "\\" : "", o->name);
+    sz = uno_efifs_size(d->idx, path);
+    o->size = sz > 0 ? (unsigned long long)sz : 0;
+    return 1;
+}
+static void fw_closedir(void *v) { fwd *d = (fwd *)v; free(d->names); free(d); }
+static const uno_fsops k_fw_ops = {
+    fw_open, fw_close, fw_fsize, fw_pread, fw_pwrite, fw_trunc, fw_sync,
+    ro_noop2, ro_noop1, ro_free, fw_opendir, fw_readdir, fw_closedir
+};
+
+static const uno_fsops *vol_ops(int vol, int *idx)
+{
+    build_map();
+    if (vol < 0 || vol >= g_nmap || fw_dead(vol)) return 0;
+    *idx = g_map[vol].idx;
+    switch (g_map[vol].kind) {
+    case KIND_RAM: return &k_ram_ops;
+    case KIND_FAT: return &k_fat_ops;
+    default:       return &k_fw_ops;
+    }
+}
+
+/* ---- the calls ------------------------------------------------------------------ */
+static uno_file *file_open_from(const void *owner, int vol, const char *path, int mode)
+{
+    int idx; const uno_fsops *o = vol_ops(vol, &idx);
+    uno_file *f; void *h;
+    if (!o || !path) return 0;
+    { UnoAutoFsEv ev; ev.vol = vol; ev.path = path; ev.len = mode;
+      unoauto_hook_fire("fs.open", &ev); }
+    h = o->open(idx, path, mode);
+    if (!h) return 0;
+    f = (uno_file *)malloc(sizeof *f);
+    if (!f) { o->close(h); return 0; }
+    f->ops = o; f->h = h; f->owner = owner;
+    f->next = g_files; g_files = f;
+    return f;
+}
+__attribute__((noinline)) uno_file *uno_fs_open(int vol, const char *path, int mode)
+{
+    return file_open_from(__builtin_return_address(0), vol, path, mode);
+}
+
+void uno_fs_close(uno_file *f)
+{
+    uno_file **pp;
+    if (!f) return;
+    for (pp = &g_files; *pp; pp = &(*pp)->next) if (*pp == f) { *pp = f->next; break; }
+    f->ops->close(f->h);
+    free(f);
+}
+
+long long uno_fs_fsize(uno_file *f) { return f ? f->ops->fsize(f->h) : -1; }
+long uno_fs_pread(uno_file *f, unsigned long long off, void *buf, long n)
+{ return f && buf ? f->ops->pread(f->h, off, buf, n) : -1; }
+long uno_fs_pwrite(uno_file *f, unsigned long long off, const void *buf, long n)
+{ return f && buf ? f->ops->pwrite(f->h, off, buf, n) : -1; }
+int uno_fs_ftruncate(uno_file *f, unsigned long long size) { return f ? f->ops->ftruncate(f->h, size) : 0; }
+int uno_fs_fsync(uno_file *f) { return f ? f->ops->fsync(f->h) : 0; }
+
+int uno_fs_replace(int vol, const char *from, const char *to)
+{
+    int idx; const uno_fsops *o = vol_ops(vol, &idx);
+    return o && from && to ? o->replace(idx, from, to) : 0;
+}
+int uno_fs_remove(int vol, const char *path)
+{
+    int idx; const uno_fsops *o = vol_ops(vol, &idx);
+    return o && path ? o->remove(idx, path) : 0;
+}
+long long uno_fs_free_bytes(int vol)
+{
+    int idx; const uno_fsops *o = vol_ops(vol, &idx);
+    return o ? o->free_bytes(idx) : -1;
+}
+
+__attribute__((noinline)) uno_dir *uno_fs_opendir(int vol, const char *path)
+{
+    int idx; const uno_fsops *o = vol_ops(vol, &idx);
+    uno_dir *d; void *h;
+    if (!o) return 0;
+    h = o->opendir(idx, path ? path : "");
+    if (!h) return 0;
+    d = (uno_dir *)malloc(sizeof *d);
+    if (!d) { o->closedir(h); return 0; }
+    d->ops = o; d->d = h; d->owner = __builtin_return_address(0);
+    d->next = g_dirs; g_dirs = d;
+    return d;
+}
+int uno_fs_readdir(uno_dir *d, uno_dirent *out) { return d && out ? d->ops->readdir(d->d, out) : 0; }
+void uno_fs_closedir(uno_dir *d)
+{
+    uno_dir **pp;
+    if (!d) return;
+    for (pp = &g_dirs; *pp; pp = &(*pp)->next) if (*pp == d) { *pp = d->next; break; }
+    d->ops->closedir(d->d);
+    free(d);
+}
+
+/* every handle and directory opened by code in [lo, hi): the shell calls this
+ * for a failed module, the loader for an unloaded one. Returns how many. */
+int uno_fs_close_range(const void *lo, const void *hi)
+{
+    const char *l = (const char *)lo, *h = (const char *)hi;
+    int n = 0, again = 1;
+    while (again) {
+        uno_file *f; uno_dir *d;
+        again = 0;
+        for (f = g_files; f; f = f->next)
+            if ((const char *)f->owner >= l && (const char *)f->owner < h) { uno_fs_close(f); n++; again = 1; break; }
+        if (again) continue;
+        for (d = g_dirs; d; d = d->next)
+            if ((const char *)d->owner >= l && (const char *)d->owner < h) { uno_fs_closedir(d); n++; again = 1; break; }
+    }
+    return n;
+}

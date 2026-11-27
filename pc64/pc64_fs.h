@@ -91,6 +91,58 @@ int  uno_fs_is_boot(int vol);
  * copies of this and should be moved onto it - both belong to other lanes. */
 int  uno_fs_pref_vol(void);
 
+/* ---- files by handle (2026-11-27) ------------------------------------------
+ * What a program that edits or streams large files needs: open once, then
+ * read and write at any 64-bit offset, change the size, and save by writing a
+ * temporary file and swapping it into place - while the old one is still open,
+ * whose handle keeps reading the old bytes until it closes. Every call above
+ * this block addresses a file by name each time and still works as before.
+ *
+ * Paths are UTF-8 and may use long names on native FAT (a component matches a
+ * file's long name, case folded, or its 8.3 name). A NEW file needs an 8.3
+ * name until long-name writing lands. FAT32 caps a file at 4 GiB - 1 byte.
+ *
+ * What each kind of volume supports is in pc64_fs.c; in short: native FAT,
+ * everything; RAM disk, read/write but no replace, remove or TEMP; firmware
+ * volumes, read-only. A call a volume cannot do fails; it never half-does it.
+ *
+ * From a task, a read or write yields between clusters (unosched/README.md).
+ * A handle opened by a module is closed for it if the module fails or is
+ * unloaded. */
+#define UNO_O_READ   0
+#define UNO_O_RDWR   1
+#define UNO_O_CREATE 2        /* with RDWR: create if missing                  */
+#define UNO_O_TRUNC  4        /* with RDWR: empty it                            */
+#define UNO_O_TEMP   8        /* delete when the last handle closes             */
+typedef struct uno_file uno_file;               /* opaque */
+uno_file *uno_fs_open(int vol, const char *path, int mode);   /* 0 = failed   */
+void      uno_fs_close(uno_file *f);
+long long uno_fs_fsize(uno_file *f);
+/* bytes moved; 0 at end of file (read); -1 on error */
+long      uno_fs_pread(uno_file *f, unsigned long long off, void *buf, long n);
+long      uno_fs_pwrite(uno_file *f, unsigned long long off, const void *buf, long n);
+int       uno_fs_ftruncate(uno_file *f, unsigned long long size);  /* 1 = ok   */
+int       uno_fs_fsync(uno_file *f);           /* size and chain on disk; 1 = ok */
+/* `from` takes the place of `to` on the same volume: `to`'s name (long name
+ * included) now holds from's contents. Works while either is open. 1 = ok */
+int       uno_fs_replace(int vol, const char *from, const char *to);
+int       uno_fs_remove(int vol, const char *path);  /* a file; works while open */
+long long uno_fs_free_bytes(int vol);          /* -1 = unknown                  */
+
+typedef struct {
+    char               name[256];              /* UTF-8, the long name if any   */
+    unsigned long long size;
+    unsigned char      is_dir;
+    unsigned int       mtime;                  /* seconds since 1970, 0 unknown */
+} uno_dirent;
+typedef struct uno_dir uno_dir;
+uno_dir  *uno_fs_opendir(int vol, const char *path);   /* "" = the root        */
+int       uno_fs_readdir(uno_dir *d, uno_dirent *out); /* 1 = entry, 0 = end   */
+void      uno_fs_closedir(uno_dir *d);
+
+/* kernel side: close every handle and directory opened by code in [lo, hi) */
+int       uno_fs_close_range(const void *lo, const void *hi);
+
 /* M3 detach: rebuild the volume map after the block-device set changed */
 void uno_fs_remap(void);
 
