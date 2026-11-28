@@ -17,7 +17,10 @@ import argparse, hashlib, json, os, subprocess, sys, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_SCRIPT = os.path.join(HERE, "vo_script.json")
 DEFAULT_OUT = os.path.join(HERE, "out", "vo")
+# ~/.config/gateway/demo-video.env holds this machine's API gateway token and the gateway's address
+# (ELEVENLABS_API_KEY, ELEVENLABS_BASE_URL); the UACM .env paths are the old fallback.
 KEY_PATHS = [
+    os.path.join(os.path.expanduser("~"), ".config", "gateway", "demo-video.env"),
     r"C:/Repos/under-a-crescent-moon/.env",
     r"\\wsl.localhost\Ubuntu-24.04\home\arin\Github\under-a-crescent-moon\.env",
     "/home/arin/Github/under-a-crescent-moon/.env",
@@ -27,7 +30,7 @@ def quota(key):
     real cost (quota already paid for) rather than an invented dollar figure."""
     try:
         req = urllib.request.Request(
-            "https://api.elevenlabs.io/v1/user/subscription",
+            f"{el_api()}/user/subscription",
             headers={"xi-api-key": key})
         d = json.load(urllib.request.urlopen(req))
         return d.get("character_count"), d.get("character_limit"), d.get("tier")
@@ -35,16 +38,29 @@ def quota(key):
         return None, None, None
 
 
+def el_api():
+    """ElevenLabs API root: the gateway when ELEVENLABS_BASE_URL is set (environment or the key file)."""
+    return (os.environ.get("ELEVENLABS_BASE_URL") or "https://api.elevenlabs.io/v1").rstrip("/")
+
+
 def api_key():
+    if os.environ.get("ELEVENLABS_API_KEY"):
+        return os.environ["ELEVENLABS_API_KEY"]
     for p in KEY_PATHS:
         try:
             with open(p, "r", encoding="utf-8", errors="ignore") as fh:
-                for line in fh:
-                    if line.startswith("ELEVENLABS_API_KEY"):
-                        return line.split("=", 1)[1].strip()
+                lines = fh.read().splitlines()
         except OSError:
             continue
-    sys.exit("no ELEVENLABS_API_KEY found (looked in the UACM .env)")
+        key = None
+        for line in lines:
+            if line.startswith("ELEVENLABS_BASE_URL="):
+                os.environ.setdefault("ELEVENLABS_BASE_URL", line.split("=", 1)[1].strip())
+            elif line.startswith("ELEVENLABS_API_KEY"):
+                key = line.split("=", 1)[1].strip()
+        if key:
+            return key
+    sys.exit("no ELEVENLABS_API_KEY found (looked in ~/.config/gateway/demo-video.env and the UACM .env)")
 
 
 def duration(path):
@@ -182,7 +198,7 @@ def main():
                                        {"stability": 0.5, "similarity_boost": 0.75}),
         }).encode("utf-8")
         req = urllib.request.Request(
-            "https://api.elevenlabs.io/v1/text-to-speech/%s" % voice,
+            f"{el_api()}/text-to-speech/%s" % voice,
             data=body, headers={"xi-api-key": key, "Content-Type": "application/json"})
         with urllib.request.urlopen(req) as r, open(dest, "wb") as fh:
             fh.write(r.read())
