@@ -88,11 +88,12 @@ needed. `adsp.c` sends it audio commands over the shared-memory link, aimed at
 the HDMI output. The commands were worked out from what Linux sends on the same
 board.
 
-**Do not turn it on: it hangs the board**, and only cutting the power brings it
-back. The DSP accepts the audio channel, but the firmware uses the same link for
-USB-C power, and the machine stops within about a minute of `adsp.c` taking the
-link away from it. The next step is to open the channel through the firmware's
-own link service instead. Nothing has been played yet.
+**Do not turn it on yet.** The first version took the link over from the firmware,
+which uses it for USB-C power, and the board froze within about a minute, both
+times, until the power was cut. `adsp.c` now opens its channel through the
+firmware's own link service instead. **That version has not run on the board**;
+the emulator has no DSP, so it only proves the driver stays out of the way there.
+Nothing has been played yet.
 
 Two facts about this firmware that matter beyond sound: boot settings are saved
 only by the firmware's own reset, so after a power cut the board repeats its

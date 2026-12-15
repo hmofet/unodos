@@ -3,13 +3,11 @@
  * The CPU cannot reach this board's audio hardware: the audio block is not even
  * mapped. The audio DSP owns it, and the board's firmware has already started
  * that DSP (it also runs USB-C power delivery), so no DSP firmware is loaded or
- * shipped here. This file only talks to it:
+ * shipped here. This file only talks to it, in two layers:
  *
- *   SMEM    a RAM area where each pair of processors has a partition. Ours
- *           with the DSP holds two 16 KB message rings and their cursors.
- *   IPCC    the doorbell: one write tells the DSP to look at its ring.
- *   GLINK   the link protocol in those rings: channels, and receive buffers
+ *   GLINK   the link to the DSP: named channels, and receive buffers
  *           ("intents") that each side offers before the other may send.
+ *           The firmware runs it and offers it as a protocol.
  *   GPR     audio commands on the channel "adsp_apps". A command names a graph
  *           of processing modules; ours is three modules long:
  *
@@ -25,23 +23,10 @@
  *
  * POLLED, like every pc64 sound driver.
  *
- * NOT FINISHED, AND IT HANGS THE BOARD. Off unless built with -DQ8B_SOUND.
- * The firmware has its own client on the same rings (USB-C power) and talks to
- * the DSP all the time. This file switches that client's doorbell off to have
- * the rings to itself. Both times that was run the whole machine stopped
- * within about a minute, firmware watchdog included, and needed its power cut.
- * The likely reason: the client waits for an answer it can no longer hear.
- * So the rings must not be taken over. The way forward is to open the audio
- * channel through the firmware's own link service.
- *
- * Also learnt on the board:
- *   - a reset through PSCI works, but this firmware saves its boot settings
- *     only in its OWN reset: after PSCI, or a power cut, "boot Windows next" is
- *     lost and the last one-time choice is used again. reset_now() below is
- *     therefore not good enough to ship.
- *   - the SoC watchdog at 0x17c10000 stops the board instead of resetting it.
- *
- * -DADSP_TRACE logs every link message.
+ * NEVER TOUCH THE LINK'S RINGS DIRECTLY. The first version did, with the
+ * firmware's doorbell masked, and the whole machine froze within a minute, both
+ * times, until the power was cut. The exact cause is not known. The firmware's
+ * link code does loop forever when one of its own checks fails.
  */
 #include "q8b.h"
 #include "adsp.h"
@@ -63,183 +48,147 @@ static int mapped(u64 a)
     return !(p & 1);
 }
 
-/* three boot services uefi.h leaves untyped */
-static void *boot_fn(int i)
-{
-    EFI_SYSTEM_TABLE *st = (EFI_SYSTEM_TABLE *)uno_pc64_st();
-    return ((void **)((char *)st->BootServices + sizeof(EFI_TABLE_HEADER)))[i];
-}
-static UINTN tpl_raise(void)    { return ((UINTN (*)(UINTN))boot_fn(0))(31); }
-static void  tpl_restore(UINTN t) { ((void (*)(UINTN))boot_fn(1))(t); }
+static EFI_BOOT_SERVICES *bs(void) { return ((EFI_SYSTEM_TABLE *)uno_pc64_st())->BootServices; }
 static int pages_below_4g(u32 bytes, u64 *a)
 {
-    *a = 0xFFFFFFFFull;
-    return ((EFI_STATUS (*)(int, int, UINTN, u64 *))boot_fn(2))(1, 2, (bytes + 4095) / 4096, a) == EFI_SUCCESS;
+    *a = 0xFFFFFFFFull;                        /* type 1: at most this address */
+    return ((EFI_STATUS (*)(int, int, UINTN, u64 *))bs()->AllocatePages)(1, 2, (bytes + 4095) / 4096, a) == EFI_SUCCESS;
 }
 
-/* ---- SMEM: find the two rings ------------------------------------------------ */
-#define SMEM      0x80900000u
-#define SMEM_TOC  0x80AFF000u                  /* the partition table, last page  */
-#define DSP_HOST  2u                           /* processor numbers: 0 is ours    */
-static u64 g_cur, g_tx, g_rx;                  /* cursors, ring out, ring in      */
-static u32 g_txn, g_rxn;
+/* ---- the firmware's GLINK service --------------------------------------------------
+ * Undocumented; the layout was worked out from how the firmware's own USB-C
+ * driver uses it (BIOS 6.0.260923). Every call also returns a link status, 0 for
+ * success, through its last argument. */
+typedef void *GCH;
+typedef struct {
+    const char *transport, *remote, *name;
+    u32 options; const void *priv;
+    void (*rx)(GCH, const void *priv, const void *pkt, const void *data, UINTN n, UINTN intent);
+    void *rx_vector, *rx_trace;
+    void (*tx_done)(GCH, const void *priv, const void *pkt, const void *data, UINTN n);
+    void (*state)(GCH, const void *priv, int event);
+    void *more[8];                             /* optional: 0 = the service's defaults */
+} GCFG;                                        /* 0x90 bytes */
+typedef struct {
+    u64 version;
+    void *link_watch, *link_unwatch;
+    EFI_STATUS (*open)(GCFG *, GCH *, int *);
+    EFI_STATUS (*close)(GCH, int *);
+    EFI_STATUS (*tx)(GCH, const void *pkt, const void *data, UINTN n, u32 options, int *);
+    void *txv;
+    EFI_STATUS (*offer)(GCH, const void *pkt, UINTN n, int *);
+    EFI_STATUS (*rx_done)(GCH, const void *data, int reuse, int *);
+    void *signals[6], *link_poll;
+    EFI_STATUS (*poll)(GCH, int *);
+} GLINK;
+#define GLINK_VERSION 0x10001u
+_Static_assert(sizeof(GCFG) == 0x90 && __builtin_offsetof(GCFG, state) == 0x48 &&
+               __builtin_offsetof(GLINK, rx_done) == 0x40 && __builtin_offsetof(GLINK, poll) == 0x80,
+               "the firmware's layout");
 
-static u64 smem_item(u32 id, u32 *size)
-{
-    u32 i, n;
-    if (!mapped(SMEM) || !mapped(SMEM_TOC) || rd(SMEM_TOC) != 0x434F5424u /* $TOC */) return 0;
-    n = rd(SMEM_TOC + 8);
-    for (i = 0; i < n && i < 40; i++) {
-        u64 e = SMEM_TOC + 32 + 48 * i, p = SMEM + rd(e), q, end;
-        if (rd(e + 12) != (DSP_HOST << 16) || rd(p) != 0x54525024u /* $PRT */) continue;
-        for (q = p + 32, end = p + rd(p + 12); q < end && (rd(q) & 0xFFFF) == 0xA5A5; ) {
-            u32 len = rd(q + 4), pad = rd(q + 8);
-            if ((rd(q) >> 16) == id) { *size = len - (pad & 0xFFFF); return q + 16 + (pad >> 16); }
-            q += 16 + (pad >> 16) + len;
-        }
-    }
-    return 0;
-}
+#define INTENTS  16u
+#define MSG_MAX  512u
+#define SLOTS    32u
+static GLINK *g_gl;
+static GCH    g_ch;
+static volatile int g_event = -1;              /* 0 connected, 1 closed, 2 the DSP left */
 
-/* ---- GLINK ---------------------------------------------------------------------- */
-enum { G_OPEN = 2, G_OPEN_ACK = 4, G_INTENT = 5, G_RX_DONE = 6, G_INTENT_REQ = 7,
-       G_INTENT_REQ_ACK = 8, G_DATA = 9, G_DATA_CONT = 12, G_RX_DONE_REUSE = 14 };
-#define IPCC       0x408000u
-#define DSP_BELL   ((3u << 16) | 0u)           /* client 3 (the DSP), signal 0    */
-#define INTENTS    16u
-#define MSG_MAX    512u
-#define CHANNEL    "adsp_apps"
-#define LCID       3u                          /* our number for the channel      */
-
-static u32 g_rcid;                             /* the DSP's number for it         */
-static int g_open;                             /* it has accepted ours            */
-static struct { u32 id, size; int busy; } g_peer[32];   /* buffers the DSP offers */
-static int g_peers;
-static u32 g_msg[MSG_MAX / 4], g_msglen;
-
-static void ring_put(const void *src, u32 n, u32 *head)
-{
-    u32 i, v = 0;
-    for (i = 0; i < n; i += 4) {
-        if (src) memcpy(&v, (const char *)src + i, 4);
-        wr(g_tx + *head, v);
-        *head = (*head + 4) % g_txn;
-    }
-}
-/* one command: an 8-byte header, then a payload padded to 8 */
-static int tx(u32 cmd, u32 p1, u32 p2, const void *data, u32 n)
-{
-    u32 h[4], hn = 8, pad = (n + 7) & ~7u, head, room;
-    UINTN old;
-    h[0] = cmd | (p1 << 16); h[1] = p2; h[2] = n; h[3] = 0;
-    if (cmd == G_DATA) hn = 16;
-    old = tpl_raise();                         /* the firmware's client may run from a timer */
-    head = rd(g_cur + 4);
-    room = (rd(g_cur) + g_txn - head - 1) % g_txn;
-    if (room < hn + pad + 8) { tpl_restore(old); return 0; }
-    ring_put(h, hn, &head);
-    ring_put(data, (n + 3) & ~3u, &head);
-    ring_put(0, pad - ((n + 3) & ~3u), &head);
-    barrier();
-    wr(g_cur + 4, head);
-    barrier();
-    wr(IPCC + 0x0C, DSP_BELL);
-    tpl_restore(old);
-    return 1;
-}
-
-static u32 rx_at(u32 tail, u32 off) { return rd(g_rx + (tail + off) % g_rxn); }
+/* Callbacks may come from the firmware's interrupt: copy, and nothing else. */
+static struct { const void *ptr; u32 n, w[MSG_MAX / 4]; } g_in[SLOTS];
+static volatile u32 g_in_put, g_in_get;
+static struct { volatile int busy; u32 w[MSG_MAX / 4]; } g_out[SLOTS];
+static const u32 *g_msg;
+static u32 g_msglen;
 static void on_message(void);                  /* a block came back, or an answer */
 
-static u32 g_tail = ~0u, g_stolen;             /* messages read by somebody else */
+static void cb_rx(GCH c, const void *priv, const void *pkt, const void *data, UINTN n, UINTN intent)
+{
+    u32 i = g_in_put % SLOTS;
+    (void)c; (void)priv; (void)pkt; (void)intent;
+    if (g_in_put - g_in_get >= SLOTS) return;  /* cannot happen: the DSP has INTENTS buffers */
+    g_in[i].ptr = data;
+    g_in[i].n = n > MSG_MAX ? 0 : (u32)n;
+    memcpy(g_in[i].w, data, g_in[i].n);
+    barrier();
+    g_in_put++;
+}
+static void cb_tx_done(GCH c, const void *priv, const void *pkt, const void *data, UINTN n)
+{
+    (void)c; (void)priv; (void)data; (void)n;
+    *(volatile int *)(UINTN)pkt = 0;
+}
+static void cb_state(GCH c, const void *priv, int event) { (void)c; (void)priv; g_event = event; }
+
 static void pump(void)
 {
-    int guard = 200;
-    if (g_tail != ~0u && rd(g_cur + 8) != g_tail) {
-        g_stolen++;
-        q8b_log("sound: the ring was read behind our back: %x, not %x", rd(g_cur + 8), g_tail);
-        g_tail = rd(g_cur + 8);
-    }
-    while (guard--) {
-        u32 tail = rd(g_cur + 8), head = rd(g_cur + 12), avail = (head + g_rxn - tail) % g_rxn;
-        u32 cmd, p1, p2, take = 8, i;
-        if (avail < 8) return;
+    int r = 0;
+    if (!g_ch) return;
+    g_gl->poll(g_ch, &r);
+    while (g_in_get != g_in_put) {
+        u32 i = g_in_get % SLOTS;
         barrier();
-        cmd = rx_at(tail, 0); p2 = rx_at(tail, 4);
-        p1 = cmd >> 16; cmd &= 0xFFFF;
+        g_gl->rx_done(g_ch, g_in[i].ptr, 1, &r);
+        g_msg = g_in[i].w; g_msglen = g_in[i].n;
 #ifdef ADSP_TRACE
-        q8b_log("rx cmd %d p1 %x p2 %x: %x %x %x %x %x %x", cmd, p1, p2, rx_at(tail, 8), rx_at(tail, 12), rx_at(tail, 16), rx_at(tail, 20), rx_at(tail, 24), rx_at(tail, 28));
+        q8b_log("dsp says %x to %x: %x %x (%d bytes)", g_msg[5], g_msg[3], g_msg[6], g_msg[7], (int)g_msglen);
 #endif
-        switch (cmd) {
-        case G_OPEN:
-            take += ((p2 & 0xFFFF) + 7) & ~7u;
-            if (rx_at(tail, 8) == 0x70736461u && rx_at(tail, 12) == 0x7070615Fu) g_rcid = p1;
-            tx(G_OPEN_ACK, p1, 0, 0, 0);
-            break;
-        case G_OPEN_ACK: if (p1 == LCID) g_open = 1; break;
-        case G_INTENT:
-            for (i = 0; i < p2; i++)
-                if (p1 == g_rcid && g_peers < 32) {
-                    g_peer[g_peers].size = rx_at(tail, 8 + 8 * i);
-                    g_peer[g_peers].id = rx_at(tail, 12 + 8 * i);
-                    g_peer[g_peers++].busy = 0;
-                }
-            take += 8 * p2;
-            break;
-        case G_RX_DONE: case G_RX_DONE_REUSE:
-            for (i = 0; p1 == g_rcid && i < (u32)g_peers; i++)
-                if (g_peer[i].id == p2) {
-                    if (cmd == G_RX_DONE_REUSE) g_peer[i].busy = 0;
-                    else g_peer[i] = g_peer[--g_peers];
-                    break;
-                }
-            break;
-        case G_INTENT_REQ: tx(G_INTENT_REQ_ACK, p1 == g_rcid ? LCID : p1, 0, 0, 0); break;
-        case G_DATA: case G_DATA_CONT: {
-            u32 n = rx_at(tail, 8);
-            int mine = p1 == g_rcid && n <= MSG_MAX;
-            take = 16 + ((n + 7) & ~7u);
-            if (avail < take) return;          /* still being written */
-            for (i = 0; mine && i < n; i += 4) g_msg[i / 4] = rx_at(tail, 16 + i);
-            g_msglen = n;
-            g_tail = (tail + take) % g_rxn;
-            wr(g_cur + 8, g_tail);
-            barrier();
-            /* give the buffer back; the firmware's own channels use one number
-             * for both directions */
-            tx(G_RX_DONE_REUSE, p1 == g_rcid ? LCID : p1, p2, 0, 0);
-            if (mine) on_message();
-            continue; }
-        default: break;                        /* versions, acks: header only */
-        }
-        g_tail = (tail + take) % g_rxn;
-        wr(g_cur + 8, g_tail);
-        barrier();
+        on_message();
+        g_in_get++;
     }
 }
 
-static int wait_for(const int *flag, int ms)
+static int wait_for(const volatile int *flag, int want, int ms)
 {
     u64 end = q8b_ms() + (u64)ms;
-    while (!*flag && q8b_ms() < end) pump();
-    return *flag;
+    while (*flag != want && q8b_ms() < end) pump();
+    return *flag == want;
 }
 
+/* Options stay 0: then "the DSP has offered no buffer" (-5) is an answer. With
+ * any other value the service waits for one, without a time limit. */
 static int send_msg(const void *m, u32 n, int ms)
 {
-    u64 end = q8b_ms() + (u64)ms, ask = 0;
+    u64 end = q8b_ms() + (u64)ms;
+    int i, r = 0;
     for (;;) {
-        int i, best = -1;
-        for (i = 0; i < g_peers; i++)
-            if (!g_peer[i].busy && g_peer[i].size >= n && (best < 0 || g_peer[i].size < g_peer[best].size)) best = i;
-        if (best >= 0) {
-            g_peer[best].busy = 1;
-            if (tx(G_DATA, LCID, g_peer[best].id, m, n)) return 1;
-            g_peer[best].busy = 0;
-        } else if (q8b_ms() >= ask) { tx(G_INTENT_REQ, LCID, n, 0, 0); ask = q8b_ms() + 50; }
-        if (q8b_ms() >= end) return 0;
+        for (i = 0; i < (int)SLOTS && g_out[i].busy; i++) ;
+        if (i < (int)SLOTS && g_event == 0) {
+            memcpy(g_out[i].w, m, n);
+            g_out[i].busy = 1;
+            r = 0;
+            if (g_gl->tx(g_ch, (const void *)(UINTN)&g_out[i].busy, g_out[i].w, n, 0, &r) == EFI_SUCCESS && !r) return 1;
+            g_out[i].busy = 0;
+        }
+        if (q8b_ms() >= end) { q8b_log("sound: cannot send (%d)", r); return 0; }
         pump();
     }
+}
+
+static int link_open(void)
+{
+    static EFI_GUID id = { 0x3BFCF64D, 0x00CD, 0x41CB, { 0xBE, 0xA5, 0xA7, 0x6C, 0x3A, 0x24, 0x3D, 0xED } };
+    static GCFG cfg;
+    EFI_HANDLE *h = 0;
+    UINTN n = 0;
+    u32 i;
+    int r = 0;
+    if (bs()->LocateHandleBuffer(2, &id, 0, &n, &h) != EFI_SUCCESS || !h) {
+        q8b_log("sound: the firmware has no DSP link"); return 0;
+    }
+    if (bs()->HandleProtocol(h[0], &id, (void **)&g_gl) != EFI_SUCCESS) g_gl = 0;
+    bs()->FreePool(h);
+    if (!g_gl || g_gl->version != GLINK_VERSION) { q8b_log("sound: unknown DSP link version"); return 0; }
+    cfg.transport = "SMEM"; cfg.remote = "lpass"; cfg.name = "adsp_apps";
+    cfg.rx = cb_rx; cfg.tx_done = cb_tx_done; cfg.state = cb_state;
+    if (g_gl->open(&cfg, &g_ch, &r) != EFI_SUCCESS || r || !g_ch) {
+        g_ch = 0; q8b_log("sound: the audio channel does not open (%d)", r); return 0;
+    }
+    if (!wait_for(&g_event, 0, 1000)) { q8b_log("sound: the DSP does not answer on the audio channel"); return 0; }
+    for (i = 0; i < INTENTS; i++)
+        if (g_gl->offer(g_ch, &g_in[0], MSG_MAX, &r) != EFI_SUCCESS || r) {
+            q8b_log("sound: buffer %d refused (%d)", (int)i, r); return 0;
+        }
+    return 1;
 }
 
 /* ---- GPR: audio commands --------------------------------------------------------- */
@@ -255,15 +204,20 @@ static int send_msg(const void *m, u32 n, int ms)
 #define OP_GRAPH_OPEN    0x01001000u
 #define OP_GRAPH_PREPARE 0x01001001u
 #define OP_GRAPH_START   0x01001002u
+#define OP_GRAPH_STOP    0x01001003u
+#define OP_GRAPH_CLOSE   0x01001004u
+#define OP_STATE         0x01001021u
 #define OP_SET_CFG       0x01001006u
 #define OP_MEM_MAP       0x0100100Cu
 #define OP_WRITE         0x0400100Au
 #define RSP_RESULT       0x02001005u
+#define RSP_STATE        0x02001007u
 #define RSP_MEM_MAP      0x02001001u
 #define EV_WRITE_DONE    0x05001004u
 
 static u32 g_p[128], g_want, g_status, g_memh;
-static int g_pn, g_param, g_answered;
+static int g_pn, g_param;
+static volatile int g_answered;
 static void w(u32 v) { if (g_pn < 128) g_p[g_pn++] = v; }
 
 static void begin(u32 op, u32 src, u32 dst)
@@ -286,7 +240,7 @@ static int command(const char *what, int has_params)
     g_p[0] |= (u32)(g_pn * 4) << 8;
     g_answered = 0; g_status = 0;
     if (!send_msg(g_p, (u32)g_pn * 4, 300)) { q8b_log("sound: %s: the DSP offers no buffer", what); return 0; }
-    if (!wait_for(&g_answered, 1000)) { q8b_log("sound: %s: no answer", what); return 0; }
+    if (!wait_for(&g_answered, 1, 1000)) { q8b_log("sound: %s: no answer", what); return 0; }
     if (g_status) { q8b_log("sound: %s: error %x", what, g_status); return 0; }
     return 1;
 }
@@ -297,6 +251,7 @@ static void container(u32 id, u32 type)
 { w(id); w(4); w(0x08001011u); w(8); w(1); w(type); prop(0x08001012u, 1); prop(0x08001013u, 0x2000); prop(0x08001014u, 2); }
 static void ports(u32 iid, u32 in, u32 out) { w(iid); w(1); w(0x08001015u); w(8); w(in); w(out); }
 
+static int g_graph;                            /* the DSP holds our graph */
 static int graph_up(void)
 {
     begin(OP_GRAPH_OPEN, APM, APM); params();
@@ -312,6 +267,7 @@ static int graph_up(void)
     param(APM, 0x08001004u);                                        /* wires: 1 out, 2 in */
     w(2); w(IID_SRC); w(1); w(IID_DEC); w(2); w(IID_DEC); w(1); w(IID_SINK); w(2);
     if (!command("graph", 1)) return 0;
+    g_graph = 1;
 
     begin(OP_SET_CFG, APM, APM); params();
     param(IID_SINK, 0x08001017u); w(48000); w(16 | (2 << 16)); w(1); /* rate, bits, channels */
@@ -370,6 +326,9 @@ static void on_message(void)
     case RSP_RESULT:
         if (g_msglen >= 32 && g_msg[6] == g_want) { g_status = g_msg[7]; g_answered = 1; }
         break;
+    case RSP_STATE:
+        if (g_want == OP_STATE) { g_status = !g_msg[6]; g_answered = 1; }
+        break;
     case RSP_MEM_MAP: g_memh = g_msg[6]; g_answered = 1; break;
     }
 }
@@ -377,8 +336,8 @@ static void on_message(void)
 /* Let stream 0xC01 through the SMMU. The firmware leaves it out of the stream
  * table, and unlisted streams are refused. The table has a "bypass" type, but
  * the hypervisor turns a write of it into "refuse". So the stream is sent to
- * the last context bank, which nobody uses, with translation switched off
- * there: addresses come out as they went in. */
+ * the last context bank we can reach, which nobody uses, with translation
+ * switched off there: addresses come out as they went in. */
 #define SMMU 0x15000000u
 static int smmu_open(void)
 {
@@ -388,9 +347,10 @@ static int smmu_open(void)
     id1 = rd(SMMU + 0x24);
     page = (id1 >> 31) ? 65536 : 4096;
     pages = 2u << ((id1 >> 28) & 7);
-    bank = (id1 & 0xFF) - 1;
+    /* the firmware maps 80 of the 110 banks, and uses the first few itself */
+    for (bank = (id1 & 0xFF) - 1; bank > 15 && !mapped(SMMU + (u64)(pages + bank) * page); bank--) ;
+    if (bank <= 15) { q8b_log("sound: no SMMU bank to use"); return 0; }
     cb = SMMU + (u64)(pages + bank) * page;
-    if (!mapped(cb)) { q8b_log("sound: SMMU bank %d at %llx is not mapped", (int)bank, cb); return 0; }
     n = rd(SMMU + 0x20) & 0xFF;
     for (i = 0; i < n; i++) {
         u32 s = rd(SMMU + 0x800 + 4 * i);
@@ -407,29 +367,6 @@ static int smmu_open(void)
     s2 = rd(SMMU + 0xC00 + 4 * slot);
     if ((s2 & 0x300FFu) != bank) { q8b_log("sound: the SMMU refused the stream (%x)", s2); return 0; }
     return 1;
-}
-
-/* ---- resets, once the firmware can no longer hear the DSP ------------------------ */
-static void (*g_fw_reset)(int, EFI_STATUS, UINTN, void *);
-static void reset_now(int type, EFI_STATUS st, UINTN n, void *data)
-{
-    register u64 x0 __asm__("x0") = type == 2 /* shutdown */ ? 0x84000008u : 0x84000009u;
-    barrier();
-    __asm__ volatile ("smc #0" : "+r"(x0) :: "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
-                      "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-    /* still here: the secure world said no, so ask the firmware after all */
-    wr(IPCC + 0x14, DSP_BELL);
-    g_fw_reset(type, st, n, data);
-}
-static void take_over(void)
-{
-    /* ResetSystem is the 11th entry of the runtime table */
-    void **rt = (void **)((char *)((EFI_SYSTEM_TABLE *)uno_pc64_st())->RuntimeServices + sizeof(EFI_TABLE_HEADER));
-    if (g_fw_reset) return;
-    g_fw_reset = (void (*)(int, EFI_STATUS, UINTN, void *))rt[10];
-    rt[10] = (void *)reset_now;
-    wr(IPCC + 0x18, DSP_BELL);                 /* the firmware's client stops listening */
-    barrier();
 }
 
 /* ---- the display side -------------------------------------------------------------------
@@ -461,43 +398,14 @@ static int dp_audio(void)
 }
 
 /* ---- what snd_pcm.c asks for ------------------------------------------------------------------ */
-static int bring_up(u64 a);
-int uno_snd_port_init(void)
+static int bring_up(void)
 {
     u64 a;
-    UINTN old;
-#ifndef Q8B_SOUND
-    return 0;
-#endif
-    if (g_up) return 1;
-    if (!mapped(SMEM) || !mapped(SMEM_TOC)) { q8b_log("sound: the firmware has not started the audio DSP"); return 0; }
+    u32 i;
+    if (!link_open()) return 0;
+    begin(OP_STATE, APM, APM);
+    if (!command("DSP state", 0)) return 0;
     if (!pages_below_4g(RING_BYTES, &a)) return 0;         /* the DSP's addresses are 32 bits */
-    old = tpl_raise();        /* nothing of the firmware's may read the ring meanwhile */
-    g_up = bring_up(a);
-    tpl_restore(old);
-    return g_up;
-}
-
-static int bring_up(u64 a)
-{
-    static const char name[16] = CHANNEL;
-    u32 n, i;
-    if (!(g_cur = smem_item(478, &n)) || !(g_tx = smem_item(479, &g_txn)) || !(g_rx = smem_item(480, &g_rxn))) {
-        q8b_log("sound: the firmware has not started the audio DSP"); return 0;
-    }
-    /* Has the DSP offered its audio channel? The firmware's client accepted the
-     * offer and ignored it, but it is still in the ring, unless minutes of power
-     * messages have gone round and over it. The number has always been 3. */
-    for (i = 0; i + 24 < g_rxn && !g_rcid; i += 8)
-        if ((rd(g_rx + i) & 0xFFFF) == G_OPEN && rd(g_rx + i + 8) == 0x70736461u && rd(g_rx + i + 12) == 0x7070615Fu)
-            g_rcid = rd(g_rx + i) >> 16;
-    q8b_log("sound: DSP link: rings %x %x, audio channel %d", g_txn, g_rxn, (int)g_rcid);
-    if (!g_rcid) g_rcid = 3;
-    take_over();
-    tx(G_OPEN, LCID, sizeof CHANNEL, name, sizeof CHANNEL);
-    if (!wait_for(&g_open, 500)) { q8b_log("sound: the DSP did not open the channel"); return 0; }
-    for (i = 0; i < INTENTS; i++) { u32 d[2]; d[0] = MSG_MAX; d[1] = i; tx(G_INTENT, LCID, 1, d, 8); }
-
     g_ring = (short *)(UINTN)a;
     memset(g_ring, 0, RING_BYTES);
     clean(g_ring, RING_BYTES);
@@ -513,6 +421,37 @@ static int bring_up(u64 a)
     g_t = uno_native_rdtsc();
     q8b_log("sound: HDMI is up");
     return 1;
+}
+
+int uno_snd_port_init(void)
+{
+#ifdef Q8B_SOUND
+    static int tried;
+    if (tried) return g_up;
+    tried = 1;
+    g_up = bring_up();
+    if (!g_up) uno_snd_port_stop();
+    return g_up;
+#else
+    (void)bring_up;
+    return 0;
+#endif
+}
+
+/* Before a reset: the DSP must not go on reading memory that is no longer ours. */
+void uno_snd_port_stop(void)
+{
+    int r = 0;
+    g_up = 0;
+    if (!g_ch) return;
+    if (g_event == 0 && g_graph) {
+        sg_list(OP_GRAPH_STOP);  command("stop", 1);
+        sg_list(OP_GRAPH_CLOSE); command("close", 1);
+        g_graph = 0;
+    }
+    g_gl->close(g_ch, &r);
+    if (!wait_for(&g_event, 1, 500)) q8b_log("sound: the audio channel did not close (%d)", r);
+    g_ch = 0;
 }
 
 short *uno_snd_port_ring(unsigned *frames) { if (frames) *frames = BLOCKS * BLOCK_FRAMES; return g_ring; }

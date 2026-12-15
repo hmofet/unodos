@@ -5,6 +5,7 @@
  * hook that keeps the firmware watchdog from expiring while the shell runs.
  */
 #include "q8b.h"
+#include "adsp.h"
 #include "../pc64/pc64_native.h"
 
 void uno_fat_sync(void);
@@ -140,6 +141,7 @@ void uno_native_kbd_reset_pulse(void) { }            /* no i8042               *
 void uno_native_reset(void)
 {
     uno_fat_sync();
+    uno_snd_port_stop();
     q8b_snp_close();
     rt()->ResetSystem(0 /* EfiResetCold */, 0, 0, 0);
     for (;;) __asm__ volatile ("wfi");

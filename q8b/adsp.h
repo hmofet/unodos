@@ -6,6 +6,7 @@ int       uno_snd_port_init(void);             /* 1 = the DSP is playing the rin
 short    *uno_snd_port_ring(unsigned *frames); /* interleaved L/R, 48 kHz           */
 unsigned  uno_snd_port_pos(void);              /* the DSP's read position, in frames */
 void      uno_snd_port_kick(void);             /* call after writing the ring       */
+void      uno_snd_port_stop(void);             /* before a reset                     */
 unsigned  uno_snd_port_blocks(void);           /* blocks played since the start     */
 
 #endif
