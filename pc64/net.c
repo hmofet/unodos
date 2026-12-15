@@ -898,6 +898,12 @@ static void dhcp_send(int type, const u8 *reqip, const u8 *srvip)
     wr32(pkt + 236, 0x63825363);                /* magic cookie */
     olen = 240;
     pkt[olen++] = 53; pkt[olen++] = 1; pkt[olen++] = (u8)type;   /* msg type */
+#ifdef UNO_DHCP_CLIENT_ID
+    /* option 61, type 1 + MAC: what Windows sends. A server that keys leases on
+     * the client id otherwise gives a dual-boot machine a second address. */
+    pkt[olen++] = 61; pkt[olen++] = 7; pkt[olen++] = 1;
+    memcpy(pkt + olen, g_mac, 6); olen += 6;
+#endif
     if (reqip) { pkt[olen++] = 50; pkt[olen++] = 4; memcpy(pkt+olen, reqip, 4); olen += 4; }
     if (srvip) { pkt[olen++] = 54; pkt[olen++] = 4; memcpy(pkt+olen, srvip, 4); olen += 4; }
     /* param request list: subnet, router, DNS. Option 6 was missing here -

@@ -101,7 +101,11 @@ long qjs_lrint(double x)
      * quickjs's call sites are pre-clamped to small ranges, so 32-bit is
      * exact (mingw long is 32-bit). */
     int r;
+#if defined(__aarch64__)
+    __asm__("fcvtns %w0, %d1" : "=r"(r) : "w"(x));   /* nearest, ties to even */
+#else
     __asm__("cvtsd2si %1, %0" : "=r"(r) : "x"(x));
+#endif
     return r;
 }
 

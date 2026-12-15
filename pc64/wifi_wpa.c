@@ -382,7 +382,12 @@ static void gen_snonce(u8 out[32])
     static u8 pool[20];
     br_sha1_context c;
     u32 lo, hi;
+#if defined(__x86_64__)
     __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+#else
+    { unsigned long long uno_native_rdtsc(void);
+      unsigned long long t = uno_native_rdtsc(); lo = (u32)t; hi = (u32)(t >> 32); }
+#endif
     br_sha1_init(&c);
     br_sha1_update(&c, pool, 20);
     br_sha1_update(&c, &lo, 4);

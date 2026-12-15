@@ -79,7 +79,9 @@
  * full non-volatile set (incl. RDI/RSI, which the SysV-only asm stub omitted),
  * so a live mp_obj_t held only in RDI/RSI is traced instead of collected. This
  * supersedes the stub in pc64_upy_stubs.c and fixes the Studio-python crash. */
+#ifndef MICROPY_GCREGS_SETJMP           /* q8b/: clang has no AArch64 setjmp */
 #define MICROPY_GCREGS_SETJMP           (1)
+#endif
 
 /* ---- machine types: LLP64 (mingw x86-64) ------------------------------- */
 typedef intptr_t  mp_int_t;             /* 64-bit, pointer sized */

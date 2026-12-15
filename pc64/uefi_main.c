@@ -207,10 +207,20 @@ void uno_pc64_pointer_speed(int pct)
 int  uno_pc64_pointer_speed_get(void) { return g_ptr_speed; }
 
 /* ---- port I/O (PC speaker) ------------------------------------------------ */
+#if defined(__x86_64__)
+#define CPU_HALT()     __asm__ volatile ("hlt")
+#define CPU_HALT_OFF() __asm__ volatile ("cli; hlt")
 static inline void outb(unsigned short port, unsigned char v)
 { __asm__ volatile ("outb %0, %1" : : "a"(v), "Nd"(port)); }
 static inline unsigned char inb(unsigned short port)
 { unsigned char v; __asm__ volatile ("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
+#else
+/* AArch64 (q8b/): no port space, so the speaker is silent by construction */
+#define CPU_HALT()     __asm__ volatile ("wfi")
+#define CPU_HALT_OFF() __asm__ volatile ("wfi")
+static inline void outb(unsigned short port, unsigned char v) { (void)port; (void)v; }
+static inline unsigned char inb(unsigned short port) { (void)port; return 0; }
+#endif
 
 /* ---- debug log: QEMU debugcon (port 0x402) - METAL-UNSAFE, opt-in only ---- */
 #ifdef UNO_DBGCON
@@ -283,7 +293,13 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     gST = SystemTable;
     gIH = ImageHandle;
     gBS = SystemTable->BootServices;
+#ifndef UNO_KEEP_FW_WATCHDOG
     gBS->SetWatchdogTimer(0, 0, 0, 0);
+#else
+    /* the port keeps the firmware watchdog armed and pets it from
+     * uno_port_poll(): on a headless board a hang has to end in a reset */
+    gBS->SetWatchdogTimer(UNO_KEEP_FW_WATCHDOG, 0x1D05, 0, 0);
+#endif
     uno_dbg_early(SystemTable);     /* debug build: stash + log + fault hooks
                                        FIRST, so even init crashes report */
     con_puts("UnoDOS 3.1 / pc64: firmware handoff...\r\n");
@@ -356,7 +372,7 @@ void uno_bios_main(const uno_bootinfo *bi)
 
     if (!bi || bi->magic != BOOTINFO_MAGIC || bi->size < BOOTINFO_SIZE ||
         !bi->fb_addr || bi->fb_bpp != 32)
-        for (;;) __asm__ volatile ("cli; hlt");
+        for (;;) CPU_HALT_OFF();
 
     gBI = bi;
     gST = 0;
@@ -366,7 +382,7 @@ void uno_bios_main(const uno_bootinfo *bi)
 
     uno_dbg_early(0);               /* stash + log + fault hooks, no firmware */
     uno_main();
-    for (;;) __asm__ volatile ("cli; hlt");
+    for (;;) CPU_HALT_OFF();
 }
 
 /* ===========================================================================
@@ -650,6 +666,13 @@ static void choose_present_path(void)
     unsigned long long t0, td, tb;
     UINT32 x, y, top;
     int rows = 32;
+#ifdef UNO_PRESENT_BLT
+    /* The port has ruled direct stores out (q8b: the framebuffer's cache
+     * attribute is the firmware's business, and a cached store need not reach
+     * the panel). Blt() is the only path, so there is nothing to time. */
+    gBltFast = 1;
+    return;
+#endif
     if (gUseBlt || !gVram || !gGop) return;      /* no choice to make */
     if (gModeH <= (UINT32)rows + 8 || gModeW > GROW_W) return;
     for (x = 0; x < gModeW; x++) row[x] = 0x00101010;
@@ -1324,7 +1347,7 @@ void uno_pc64_init(void)
 
     if (!gBI && (EFI_ERROR(gBS->LocateProtocol(&gopGuid, 0, (void **)&gGop)) || !gGop)) {
         con_puts("pc64: no GOP - cannot continue\r\n");
-        for (;;) __asm__ volatile ("hlt");
+        for (;;) CPU_HALT();
     }
 
     set_geometry(-1);               /* keep the native mode, auto zoom */
@@ -1527,6 +1550,9 @@ void uno_pc64_init(void)
     uno_dbg_write_bootenv();
     uno_dbg_write_bootlog();
 #endif
+#ifdef UNO_ATTACHED_HEAP
+    heap_reserve();                     /* a port that never detaches (q8b/)  */
+#endif
 #ifndef UNO_NO_DETACH
     /* A BIOS boot has nothing to detach FROM. Saying so explicitly matters:
      * gDetachWhy is what the System window renders, and "not evaluated" on a
@@ -1651,7 +1677,7 @@ void uno_pc64_init(void)
                     "volume, and every subsystem below this point would be "
                     "reaching for a disk that is not ours");
         splash_stage(4, "detach failed - power off and remove the USB stick");
-        for (;;) __asm__ volatile ("hlt");
+        for (;;) CPU_HALT();
     }
     splash_stage(4, "security (accounts / RBAC)");
 #ifdef UNO_SECTEST
@@ -2194,6 +2220,9 @@ void uno_pc64_poll(void)
     poll_pointer();
     if (first) { stage_mark2(3, 0x00FF8000); first = 0; }  /* orange: pointer too */
     uno_snd_poll();                 /* keep the PCM ring ahead of the hardware */
+#ifdef UNO_PORT_POLL
+    { void uno_port_poll(void); uno_port_poll(); }   /* the port's per-frame work */
+#endif
 }
 
 /* ===========================================================================
@@ -2653,7 +2682,7 @@ static void power_down(int off)
                             "nothing left to try");
         unolog_flush();
     }
-    for (;;) __asm__ volatile ("hlt");
+    for (;;) CPU_HALT();
 }
 
 void uno_pc64_shutdown(void) { power_down(1); }
@@ -2709,6 +2738,46 @@ static void bootname16(CHAR16 *wn, int idx)
     wn[4]=(CHAR16)(unsigned char)hx[(idx>>12)&15]; wn[5]=(CHAR16)(unsigned char)hx[(idx>>8)&15];
     wn[6]=(CHAR16)(unsigned char)hx[(idx>>4)&15];  wn[7]=(CHAR16)(unsigned char)hx[idx&15];
     wn[8]=0;
+}
+
+/* Walk the firmware's boot menu: the `i`-th entry of BootOrder (0-based).
+ * Fills the Boot#### number, its description (ASCII, '?' for the rest) and
+ * whether it is active. Returns 1, 0 past the end, -1 when the variables are
+ * out of reach (detached, or no firmware). The URC `boots` and `bootto` verbs
+ * are the callers: a name is something an operator can type, while a number
+ * changes whenever an installer rewrites the menu. */
+int uno_pc64_boot_entry(int i, unsigned int *num, char *desc, int cap, int *active)
+{
+    static EFI_GUID gv = { 0x8BE4DF61, 0x93CA, 0x11d2,
+        { 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C } };
+    typedef EFI_STATUS (*GETV)(CHAR16 *, EFI_GUID *, UINT32 *, UINTN *, void *);
+    static CHAR16 bo[] = { 'B','o','o','t','O','r','d','e','r', 0 };
+    static unsigned short order[128];
+    static unsigned char v[2048];
+    CHAR16 bn[9];
+    UINTN sz = sizeof order;
+    UINT32 at;
+    GETV getv;
+    int k;
+    if (gDetached || !gST || !rts()->GetVariable) return -1;
+    getv = (GETV)rts()->GetVariable;
+    if (getv(bo, &gv, &at, &sz, order) != EFI_SUCCESS) return -1;
+    if (i < 0 || (UINTN)i >= sz / 2) return 0;
+    if (num) *num = order[i];
+    if (active) *active = 0;
+    if (cap > 0) desc[0] = 0;
+    bootname16(bn, order[i]);
+    sz = sizeof v;
+    /* EFI_LOAD_OPTION: u32 attributes, u16 path length, then the description */
+    if (getv(bn, &gv, &at, &sz, v) != EFI_SUCCESS || sz < 8) return 1;
+    if (active) *active = v[0] & 1;
+    for (k = 0; k < cap - 1 && (UINTN)(6 + 2 * k + 1) < sz; k++) {
+        int c = v[6 + 2 * k] | (v[7 + 2 * k] << 8);
+        if (!c) break;
+        desc[k] = (c >= 32 && c < 127) ? (char)c : '?';
+    }
+    if (cap > 0) desc[k] = 0;
+    return 1;
 }
 
 /* Author a UEFI Boot#### entry that boots `efi_path` (e.g.
@@ -2875,6 +2944,9 @@ static void efifs_scan(void)
 {
     EFI_HANDLE *b = 0; UINTN n = 0, i;
     if (gFsScanned) return; gFsScanned = 1;
+#ifdef UNO_FW_BOOT_DISK_ONLY
+    return;           /* blkdev.c already serves the one disk this port may touch */
+#endif
     if (gBS->LocateHandleBuffer(2 /*ByProtocol*/, &gSfsGuid, 0, &n, &b) == EFI_SUCCESS && b) {
         for (i = 0; i < n && gNFs < 16; i++) gFsH[gNFs++] = b[i];
         gBS->FreePool(b);

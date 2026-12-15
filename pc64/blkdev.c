@@ -158,6 +158,12 @@ static void fw_scan(void)
         { void *bdp = uno_pc64_boot_dp();
           if (dpv && bdp && dp_is_prefix((const unsigned char *)dpv,
                                          (const unsigned char *)bdp)) d.is_boot = 1; }
+#ifdef UNO_FW_BOOT_DISK_ONLY
+        /* q8b/: the same board holds another system's disks. This port sees
+         * only the disk it was started from, so no app and no remote command
+         * can reach the others. */
+        if (!d.is_boot) continue;
+#endif
         if (uno_blk_register(&d)) fwidx++;
     }
     BS->FreePool(hs);
