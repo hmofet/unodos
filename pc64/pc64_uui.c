@@ -2179,7 +2179,7 @@ static void build_sys(unoui_window *w)
      * what a machine is doing. */
     unoui_add_label(w, gx, y,
                     uno_pc64_bootinfo() ? "x86-64 legacy BIOS  -  bare metal  -  10 themes"
-                                        : 
+                                        :
 #if defined(__aarch64__)
                                           "AArch64 UEFI  -  bare metal  -  10 themes");
 #else
