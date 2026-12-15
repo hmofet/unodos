@@ -6,7 +6,9 @@
  */
 #include "q8b.h"
 #include "adsp.h"
+#include "gpu.h"
 #include "../pc64/pc64_native.h"
+#include "../pc64/pc64_fs.h"
 
 void uno_fat_sync(void);
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable);
@@ -142,6 +144,7 @@ void uno_native_reset(void)
 {
     uno_fat_sync();
     uno_snd_port_stop();
+    q8b_gpu_stop();
     q8b_snp_close();
     rt()->ResetSystem(0 /* EfiResetCold */, 0, 0, 0);
     for (;;) __asm__ volatile ("wfi");
@@ -170,8 +173,10 @@ void q8b_watchdog_pet(void)
 void uno_port_poll(void);
 void uno_port_poll(void)
 {
+    static int gpu;
     q8b_watchdog_pet();
     q8b_urc_tick();
+    if (!gpu && uno_fs_volumes() > 1) { gpu = 1; q8b_gpu_start(); }    /* its firmware is on the stick */
 }
 
 /* ---- hardware this machine does not have ------------------------------------ */

@@ -797,6 +797,11 @@ void uno_pc64_res_set(int idx)
 static int gSavedW, gSavedH;
 void uno_pc64_lowres(int on)
 {
+#ifdef UNO_PORT_HAS_3D
+    int UNO_PORT_HAS_3D(void);
+    /* The port's GPU draws the 3D (q8b): a smaller picture would only look worse. */
+    if (on && UNO_PORT_HAS_3D()) return;
+#endif
     if (on && !gLowres) {
         gSavedW = uno_fb_w; gSavedH = uno_fb_h; gLowres = 1;
         apply_desktop((int)(gModeW / 4), (int)(gModeH / 4));  /* ~1/16 the pixels */
@@ -2315,6 +2320,13 @@ static void blt_present_banded(const fb_px *fb, int fbw, int fbh)
  * the union of the old and new cursor bands instead of the whole framebuffer. */
 static int g_cur_prev_y = -1;
 static int g_present_conly;             /* set by uno_pc64_present_cursor()    */
+#ifdef UNO_PORT_PRESENT
+/* The port scales the changed part of the picture onto the screen itself (q8b: on the
+ * GPU). 1 = done; 0 = not available; -1 = it just failed, so the screen may be behind
+ * the dirty flags and everything must be redrawn. */
+int UNO_PORT_PRESENT(const fb_px *px, int w, int h, const unsigned char *dirty, const short *x0, const short *x1,
+                     int ox, int oy, int ow, int oh, int swap);
+#endif
 
 void uno_pc64_present(void)
 {
@@ -2366,6 +2378,13 @@ void uno_pc64_present(void)
     /* nothing changed since the last present: skip the VRAM write pass entirely
        (common - a drag only touches a few rows, an idle frame touches none). */
     if (!any_dirty) { gShadowValid = 1; uno_pc64_delay_ms(1); return; }
+
+#ifdef UNO_PORT_PRESENT
+    x = UNO_PORT_PRESENT(gShadow, fbw, fbh, gDirtyRow, gDirtyX0, gDirtyX1,
+                         (int)gOffX, (int)gOffY, gOutW, gOutH, gSwapRB);
+    if (x > 0) { gShadowValid = 1; uno_pc64_delay_ms(1); return; }
+    if (x < 0) for (sy = 0; sy < fbh; sy++) { gDirtyRow[sy] = 1; gDirtyX0[sy] = 0; gDirtyX1[sy] = (short)(fbw - 1); }
+#endif
 
     /* Surface Blt anomaly: on the Surface, present ran ~3x SLOWER than its own
      * blt bench predicted (163-227 ms vs ~62 ms) with 77 hitches/pass, while
