@@ -130,7 +130,10 @@ static void pump(void)
         g_gl->rx_done(g_ch, g_in[i].ptr, 1, &r);
         g_msg = g_in[i].w; g_msglen = g_in[i].n;
 #ifdef ADSP_TRACE
-        q8b_log("dsp says %x to %x: %x %x (%d bytes)", g_msg[5], g_msg[3], g_msg[6], g_msg[7], (int)g_msglen);
+        if (g_msg[5] != 0x05001004u /* EV_WRITE_DONE */)
+            q8b_log("dsp says %x to %x: %x %x (%d bytes)", g_msg[5], g_msg[3], g_msg[6], g_msg[7], (int)g_msglen);
+        else if (g_in_get % 64 == 0)
+            q8b_log("block done: %x %x %x %x %x %x %x %x", g_msg[6], g_msg[7], g_msg[8], g_msg[9], g_msg[10], g_msg[11], g_msg[12], g_msg[13]);
 #endif
         on_message();
         g_in_get++;

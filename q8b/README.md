@@ -68,7 +68,7 @@ above it, add `0x140000000`, and look in `llvm-objdump -d BOOTAA64.EFI`.
 
 ## What is missing
 
-- Sound: a driver is started (`adsp.c`) but **has not played anything yet**, so
+- Sound: a driver is started (`adsp.c`) but **has not been heard yet**, so
   it is off. See below. Music and UnoAmp open but are silent.
 - Wi-Fi: nothing is soldered to the board; it has an empty M.2 E-key slot. With
   no cable, UnoDOS looks there for a card pc64 has a driver for (Intel 8000 to
@@ -88,12 +88,14 @@ needed. `adsp.c` sends it audio commands over the shared-memory link, aimed at
 the HDMI output. The commands were worked out from what Linux sends on the same
 board.
 
-**Do not turn it on yet.** The first version took the link over from the firmware,
-which uses it for USB-C power, and the board froze within about a minute, both
-times, until the power was cut. `adsp.c` now opens its channel through the
-firmware's own link service instead. **That version has not run on the board**;
-the emulator has no DSP, so it only proves the driver stays out of the way there.
-Nothing has been played yet.
+It opens its channel through the firmware's own link service. An earlier version
+took the link over instead, and the board froze within about a minute, both times,
+until the power was cut: the firmware uses that link for USB-C power.
+
+Tested on the board as a separate module (2026-12-15), twice: the DSP accepts
+every command, plays at exactly 48 kHz (562 blocks in 24 s, no errors), closes
+cleanly and opens again, and the board stays up. **Nobody has confirmed hearing it
+yet**, and it has not run inside the shell, so it stays off by default.
 
 Two facts about this firmware that matter beyond sound: boot settings are saved
 only by the firmware's own reset, so after a power cut the board repeats its
