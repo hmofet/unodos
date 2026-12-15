@@ -87,8 +87,9 @@ started that DSP, so no Qualcomm firmware is needed. `adsp.c` opens an audio cha
 through the firmware's own link service and sends the commands Linux sends on the
 same board.
 
-Proven on the board (2026-12-15): tones heard from the monitor; tunes, MIDI and MP3
-from the Music app, over ten minutes without a late block; a reboot during playback.
+Tested on the board (2026-12-15): test tones heard from the monitor. The Music app
+then played tunes, MIDI and MP3 for over ten minutes, with steady timing each time it
+was measured, and a reboot during playback worked.
 
 Limits:
 
