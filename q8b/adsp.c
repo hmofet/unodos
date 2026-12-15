@@ -23,18 +23,25 @@
  * samples on the wire next to the picture. HDMI here is a DisplayPort output
  * with a converter chip behind it.
  *
- * POLLED, like every pc64 sound driver. The firmware has its own client on the
- * same rings (USB-C status). Its doorbell interrupt is switched off when this
- * driver takes the rings, and from then on its messages are answered here.
- * That seems to have a price: after the first run on the board its reset never
- * completed. The likely reason is that the firmware's reset talks to the DSP
- * first and waits for an answer it can no longer hear. So from the same moment
- * every reset, the firmware watchdog's included, goes straight to the secure
- * world (PSCI) instead. NOT YET TRIED ON THE BOARD.
+ * POLLED, like every pc64 sound driver.
  *
- * NOT FINISHED, so it is off unless built with -DQ8B_SOUND. On the board the DSP
- * accepted the channel but offered no buffer for the first command, so nothing
- * has been played yet. -DADSP_TRACE logs every link message.
+ * NOT FINISHED, AND IT HANGS THE BOARD. Off unless built with -DQ8B_SOUND.
+ * The firmware has its own client on the same rings (USB-C power) and talks to
+ * the DSP all the time. This file switches that client's doorbell off to have
+ * the rings to itself. Both times that was run the whole machine stopped
+ * within about a minute, firmware watchdog included, and needed its power cut.
+ * The likely reason: the client waits for an answer it can no longer hear.
+ * So the rings must not be taken over. The way forward is to open the audio
+ * channel through the firmware's own link service.
+ *
+ * Also learnt on the board:
+ *   - a reset through PSCI works, but this firmware saves its boot settings
+ *     only in its OWN reset: after PSCI, or a power cut, "boot Windows next" is
+ *     lost and the last one-time choice is used again. reset_now() below is
+ *     therefore not good enough to ship.
+ *   - the SoC watchdog at 0x17c10000 stops the board instead of resetting it.
+ *
+ * -DADSP_TRACE logs every link message.
  */
 #include "q8b.h"
 #include "adsp.h"
@@ -144,9 +151,15 @@ static int tx(u32 cmd, u32 p1, u32 p2, const void *data, u32 n)
 static u32 rx_at(u32 tail, u32 off) { return rd(g_rx + (tail + off) % g_rxn); }
 static void on_message(void);                  /* a block came back, or an answer */
 
+static u32 g_tail = ~0u, g_stolen;             /* messages read by somebody else */
 static void pump(void)
 {
     int guard = 200;
+    if (g_tail != ~0u && rd(g_cur + 8) != g_tail) {
+        g_stolen++;
+        q8b_log("sound: the ring was read behind our back: %x, not %x", rd(g_cur + 8), g_tail);
+        g_tail = rd(g_cur + 8);
+    }
     while (guard--) {
         u32 tail = rd(g_cur + 8), head = rd(g_cur + 12), avail = (head + g_rxn - tail) % g_rxn;
         u32 cmd, p1, p2, take = 8, i;
@@ -160,6 +173,7 @@ static void pump(void)
         switch (cmd) {
         case G_OPEN:
             take += ((p2 & 0xFFFF) + 7) & ~7u;
+            if (rx_at(tail, 8) == 0x70736461u && rx_at(tail, 12) == 0x7070615Fu) g_rcid = p1;
             tx(G_OPEN_ACK, p1, 0, 0, 0);
             break;
         case G_OPEN_ACK: if (p1 == LCID) g_open = 1; break;
@@ -188,7 +202,8 @@ static void pump(void)
             if (avail < take) return;          /* still being written */
             for (i = 0; mine && i < n; i += 4) g_msg[i / 4] = rx_at(tail, 16 + i);
             g_msglen = n;
-            wr(g_cur + 8, (tail + take) % g_rxn);
+            g_tail = (tail + take) % g_rxn;
+            wr(g_cur + 8, g_tail);
             barrier();
             /* give the buffer back; the firmware's own channels use one number
              * for both directions */
@@ -197,7 +212,8 @@ static void pump(void)
             continue; }
         default: break;                        /* versions, acks: header only */
         }
-        wr(g_cur + 8, (tail + take) % g_rxn);
+        g_tail = (tail + take) % g_rxn;
+        wr(g_cur + 8, g_tail);
         barrier();
     }
 }
@@ -374,14 +390,14 @@ static int smmu_open(void)
     pages = 2u << ((id1 >> 28) & 7);
     bank = (id1 & 0xFF) - 1;
     cb = SMMU + (u64)(pages + bank) * page;
-    if (!mapped(cb)) return 0;
+    if (!mapped(cb)) { q8b_log("sound: SMMU bank %d at %llx is not mapped", (int)bank, cb); return 0; }
     n = rd(SMMU + 0x20) & 0xFF;
     for (i = 0; i < n; i++) {
         u32 s = rd(SMMU + 0x800 + 4 * i);
         if (!(s >> 31)) { if (slot == ~0u) slot = i; }
         else if (!((s ^ 0xC01u) & 0x7FFFu & ~(s >> 16))) { slot = i; break; }
     }
-    if (slot == ~0u) return 0;
+    if (slot == ~0u) { q8b_log("sound: no free SMMU entry"); return 0; }
     wr(cb, 0);                                  /* SCTLR: translation off        */
     wr(SMMU + page + 0x800 + 4 * bank, 1);      /* CBA2R: 64-bit addresses       */
     wr(SMMU + page + 4 * bank, 1u << 16);       /* CBAR: stage 1 only            */
@@ -445,32 +461,43 @@ static int dp_audio(void)
 }
 
 /* ---- what snd_pcm.c asks for ------------------------------------------------------------------ */
+static int bring_up(u64 a);
 int uno_snd_port_init(void)
 {
-    static const char name[16] = CHANNEL;
-    u32 n, i;
     u64 a;
+    UINTN old;
 #ifndef Q8B_SOUND
     return 0;
 #endif
     if (g_up) return 1;
+    if (!mapped(SMEM) || !mapped(SMEM_TOC)) { q8b_log("sound: the firmware has not started the audio DSP"); return 0; }
+    if (!pages_below_4g(RING_BYTES, &a)) return 0;         /* the DSP's addresses are 32 bits */
+    old = tpl_raise();        /* nothing of the firmware's may read the ring meanwhile */
+    g_up = bring_up(a);
+    tpl_restore(old);
+    return g_up;
+}
+
+static int bring_up(u64 a)
+{
+    static const char name[16] = CHANNEL;
+    u32 n, i;
     if (!(g_cur = smem_item(478, &n)) || !(g_tx = smem_item(479, &g_txn)) || !(g_rx = smem_item(480, &g_rxn))) {
         q8b_log("sound: the firmware has not started the audio DSP"); return 0;
     }
     /* Has the DSP offered its audio channel? The firmware's client accepted the
-     * offer and ignored it, but it is still in the ring: nothing has been round
-     * the ring and over it yet. */
+     * offer and ignored it, but it is still in the ring, unless minutes of power
+     * messages have gone round and over it. The number has always been 3. */
     for (i = 0; i + 24 < g_rxn && !g_rcid; i += 8)
         if ((rd(g_rx + i) & 0xFFFF) == G_OPEN && rd(g_rx + i + 8) == 0x70736461u && rd(g_rx + i + 12) == 0x7070615Fu)
             g_rcid = rd(g_rx + i) >> 16;
     q8b_log("sound: DSP link: rings %x %x, audio channel %d", g_txn, g_rxn, (int)g_rcid);
-    if (!g_rcid) return 0;
+    if (!g_rcid) g_rcid = 3;
     take_over();
     tx(G_OPEN, LCID, sizeof CHANNEL, name, sizeof CHANNEL);
     if (!wait_for(&g_open, 500)) { q8b_log("sound: the DSP did not open the channel"); return 0; }
     for (i = 0; i < INTENTS; i++) { u32 d[2]; d[0] = MSG_MAX; d[1] = i; tx(G_INTENT, LCID, 1, d, 8); }
 
-    if (!pages_below_4g(RING_BYTES, &a)) return 0;         /* the DSP's addresses are 32 bits */
     g_ring = (short *)(UINTN)a;
     memset(g_ring, 0, RING_BYTES);
     clean(g_ring, RING_BYTES);
@@ -484,7 +511,6 @@ int uno_snd_port_init(void)
     sg_list(OP_GRAPH_START);   if (!command("start", 1)) return 0;
     for (i = 0; i < BLOCKS; i++) if (!give(i)) return 0;
     g_t = uno_native_rdtsc();
-    g_up = 1;
     q8b_log("sound: HDMI is up");
     return 1;
 }

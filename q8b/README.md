@@ -88,11 +88,16 @@ needed. `adsp.c` sends it audio commands over the shared-memory link, aimed at
 the HDMI output. The commands were worked out from what Linux sends on the same
 board.
 
-On the board so far: the link is found and the DSP accepts the channel, but it
-offered no buffer for the first command. The board's next reset then hung until
-the power was cut. `adsp.c` now resets through PSCI once it has taken the link;
-that fix has not run on the board. **Do not try it on a board nobody can reach
-to unplug.**
+**Do not turn it on: it hangs the board**, and only cutting the power brings it
+back. The DSP accepts the audio channel, but the firmware uses the same link for
+USB-C power, and the machine stops within about a minute of `adsp.c` taking the
+link away from it. The next step is to open the channel through the firmware's
+own link service instead. Nothing has been played yet.
+
+Two facts about this firmware that matter beyond sound: boot settings are saved
+only by the firmware's own reset, so after a power cut the board repeats its
+last one-time boot (UnoDOS, if that is what was cut); and the SoC's hardware
+watchdog stops the board rather than resetting it.
 
     UNO_EXTRA="-DQ8B_SOUND -DADSP_TRACE" q8b/build.sh
 
