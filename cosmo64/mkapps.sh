@@ -19,7 +19,7 @@ CC="$LMBIN/aarch64-w64-mingw32-clang"
 NM="$LMBIN/llvm-nm"
 PY="${PY:-python3}"
 MKUNO=../pc64/tools/mkuno.py
-OUT=build/apps
+OUT="${OUT:-build/apps}"        # q8b/mk.sh builds the same modules elsewhere
 mkdir -p "$OUT"
 
 # The legal-import list, from the kernel's own table. `n` is the KX() macro's
@@ -132,6 +132,9 @@ office uocalc uochrome uoicons uodlg uobars uofile uoapp uxl_sheet uxl_calc uxl_
        -- unodoc ud_cfb ud_xls ud_xlsw ud_ptg ud_ptgc ud_zip ud_xml ud_xlsx ud_ooxz ud_xlsxw
 office uoshow uochrome uoicons uodlg uobars uofile uoapp uos_geom uos_model uos_render \
        -- unodoc ud_cfb ud_ppt ud_pptw ud_escher ud_zip ud_xml ud_pptx ud_ooxz ud_pptxw
+
+# the two probes below drive the Cosmo's own audio hardware
+[ -n "$NOPROBES" ] && { echo "[mkapps] done:"; ls -l "$OUT"/*.UNO; exit 0; }
 
 # ---- diagnostics (flags 1): not for the card by default ---------------------
 # AFEPROBE.UNO pokes the audio clock tree on the live phone (afeprobe.c). It
