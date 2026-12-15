@@ -52,8 +52,17 @@ static pci_dev g_pci;
 static int g_present, g_bound, g_joined;
 static u8  g_mac[6];
 
-static u32 rd(u32 o){ return *(volatile u32 *)(g_bar+o); }
-static void wr(u32 o,u32 v){ *(volatile u32 *)(g_bar+o)=v; }
+/* Arm does not order ordinary memory (the DMA rings) against device memory (the
+ * registers) by itself the way x86 does. */
+#if defined(__aarch64__)
+#define IO_WMB() __asm__ volatile ("dsb st" ::: "memory")
+#define IO_RMB() __asm__ volatile ("dsb ld" ::: "memory")
+#else
+#define IO_WMB() ((void)0)
+#define IO_RMB() ((void)0)
+#endif
+static u32 rd(u32 o){ u32 v=*(volatile u32 *)(g_bar+o); IO_RMB(); return v; }
+static void wr(u32 o,u32 v){ IO_WMB(); *(volatile u32 *)(g_bar+o)=v; }
 
 /* =====================================================================
  * registers (pcie.h)

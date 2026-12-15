@@ -68,18 +68,44 @@ above it, add `0x140000000`, and look in `llvm-objdump -d BOOTAA64.EFI`.
 
 ## What is missing
 
-- Sound: no driver. Music and UnoAmp open but are silent.
-- Wi-Fi, Bluetooth and the GPU: no drivers. 3D is software rendered.
+- Sound: a driver is started (`adsp.c`) but **has not played anything yet**, so
+  it is off. See below. Music and UnoAmp open but are silent.
+- Wi-Fi: nothing is soldered to the board; it has an empty M.2 E-key slot. With
+  no cable, UnoDOS looks there for a card pc64 has a driver for (Intel 8000 to
+  AX210, some Realtek and Marvell; firmware and `WIFI.CFG` as in
+  `pc64/NETWORK.md`). **No card has been tried.** Only the PCI side is tested, in
+  an emulator, with a wired card (`test/pci_test.py`).
+- Bluetooth and the GPU: no drivers. 3D is software rendered.
 - Studio and C programs: their compiler emits x86-64 only. Python works.
 - Installing to a disk: the installer offers no targets, on purpose.
 - The Linux and Android appliances: no hypervisor support here.
+
+## Sound: where it stands
+
+The processor cannot reach the audio hardware; the audio DSP owns it. The
+board's firmware has already started that DSP, so no Qualcomm firmware is
+needed. `adsp.c` sends it audio commands over the shared-memory link, aimed at
+the HDMI output. The commands were worked out from what Linux sends on the same
+board.
+
+On the board so far: the link is found and the DSP accepts the channel, but it
+offered no buffer for the first command. The board's next reset then hung until
+the power was cut. `adsp.c` now resets through PSCI once it has taken the link;
+that fix has not run on the board. **Do not try it on a board nobody can reach
+to unplug.**
+
+    UNO_EXTRA="-DQ8B_SOUND -DADSP_TRACE" q8b/build.sh
+
+The headphone jack is a separate codec (WCD9385) and is not started.
 
 ## Files
 
 | | |
 |---|---|
 | `native.c`, `cpu.s` | entry, time, reset, watchdog |
-| `net_snp.c` | the network card, over SNP |
+| `net_snp.c` | the network card, over SNP; a card in the M.2 slot when there is no cable |
+| `pci_fw.c` | PCI for pc64's Wi-Fi drivers, over the firmware; shows Wi-Fi cards only |
+| `adsp.c` | sound through the audio DSP: unfinished, off by default |
 | `urc.c` | the remote channel's platform half, `URC.CFG`, the log (`\Q8BLOG.TXT`) |
 | `entropy.c` | random numbers from the firmware |
 | `stubs.c` | the PC hardware this board does not have |

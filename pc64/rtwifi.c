@@ -54,12 +54,21 @@ static pci_dev g_pci;
 static int g_present, g_bound, g_joined;
 static u8  g_mac[6];
 
-static u8  r8 (u32 o){ return *(volatile u8  *)(g_bar+o); }
-static u16 r16(u32 o){ return *(volatile u16 *)(g_bar+o); }
-static u32 r32(u32 o){ return *(volatile u32 *)(g_bar+o); }
-static void w8 (u32 o,u8  v){ *(volatile u8  *)(g_bar+o)=v; }
-static void w16(u32 o,u16 v){ *(volatile u16 *)(g_bar+o)=v; }
-static void w32(u32 o,u32 v){ *(volatile u32 *)(g_bar+o)=v; }
+/* Arm does not order ordinary memory (the DMA rings) against device memory (the
+ * registers) by itself the way x86 does. */
+#if defined(__aarch64__)
+#define IO_WMB() __asm__ volatile ("dsb st" ::: "memory")
+#define IO_RMB() __asm__ volatile ("dsb ld" ::: "memory")
+#else
+#define IO_WMB() ((void)0)
+#define IO_RMB() ((void)0)
+#endif
+static u8  r8 (u32 o){ u8  v=*(volatile u8  *)(g_bar+o); IO_RMB(); return v; }
+static u16 r16(u32 o){ u16 v=*(volatile u16 *)(g_bar+o); IO_RMB(); return v; }
+static u32 r32(u32 o){ u32 v=*(volatile u32 *)(g_bar+o); IO_RMB(); return v; }
+static void w8 (u32 o,u8  v){ IO_WMB(); *(volatile u8  *)(g_bar+o)=v; }
+static void w16(u32 o,u16 v){ IO_WMB(); *(volatile u16 *)(g_bar+o)=v; }
+static void w32(u32 o,u32 v){ IO_WMB(); *(volatile u32 *)(g_bar+o)=v; }
 static void set16(u32 o,u16 m){ w16(o,(u16)(r16(o)|m)); }
 static void set32(u32 o,u32 m){ w32(o,r32(o)|m); }
 static void clr32(u32 o,u32 m){ w32(o,r32(o)&~m); }

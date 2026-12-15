@@ -33,7 +33,8 @@ LAX="-Wno-error=implicit-function-declaration -Wno-error=incompatible-function-p
 # UNO_URC_CFG ........... the remote PIN comes from \URC.CFG, production rules
 PORT="-DUNO_NO_DETACH -DUNO_FW_BOOT_DISK_ONLY -DUNO_PRESENT_BLT -DUNO_PORT_POLL \
  -DUNO_KEEP_FW_WATCHDOG=240 -DUNO_URC_CFG -DUNO_ATTACHED_HEAP -DUNO_NET_BRINGUP_EXTERNAL -DUNO_DHCP_CLIENT_ID \
- -DTLS_ENT_PLATFORM -DUNO_MODLOAD_LOG -DUNO_U3D_BACKEND=u3d_backend_soft"
+ -DTLS_ENT_PLATFORM -DUNO_MODLOAD_LOG -DUNO_U3D_BACKEND=u3d_backend_soft \
+ -DUNO_SND_BACKEND_PORT=\"HDMI\""
 UCF="$BASE $LAX $PORT -Iinclude -I. -I../uno3d -Ibearssl/inc -DUNO_COLOR=1 -DUNO_PC64 \
  -Dmain=uno_main -DUNO_UUI -DUNO_BG_CACHE -DUNO_EXFAT -I../unoui -I../unosound -I../unomedia \
  -I../unoacpi -I../unoacpi/uacpi/include -I../unorx -Iunocode ${UNO_EXTRA:-}"
@@ -43,7 +44,7 @@ UCF="$BASE $LAX $PORT -Iinclude -I. -I../uno3d -Ibearssl/inc -DUNO_COLOR=1 -DUNO
 job() { echo "$1|$2|$3" >> $B/jobs; }
 
 # Left out, all of it hardware this board does not have or must not touch:
-#   AC97 sound, IDE, MTRRs, the 8042/CMOS/TSC file, port-I/O PCI
+#   AC97 sound (adsp.c instead), IDE, MTRRs, the 8042/CMOS/TSC file, port-I/O PCI (pci_fw.c instead)
 #   the hypervisor (VMX/SVM), uACPI's host half, the legacy BIOS entry
 #   installer: it would offer to erase the Windows and Linux disk
 #   unoauto_compat/_serial: urc.c stands in
@@ -52,7 +53,7 @@ OUT=" ac97 acpi_host bios_entry hv_phases hv_svm hv_vmx ide pc64_mtrr pc64_nativ
 LIST=$(sed -n 's/^    for f in \(pc64_fetch .* ntfs\); do$/\1/p' build.sh)
 [ -n "$LIST" ] || { echo "FAIL: the kernel file list in pc64/build.sh moved"; exit 1; }
 for f in $LIST exfat; do case "$OUT" in *" $f "*) ;; *) job $f U $f.c;; esac; done
-for f in native net_snp urc entropy stubs; do job q_$f U ../q8b/$f.c; done
+for f in native net_snp urc entropy stubs adsp pci_fw; do job q_$f U ../q8b/$f.c; done
 job cpu S ../q8b/cpu.s
 job unosound_seq U ../unosound/unosound_seq.c
 job uno_task U ../unosched/uno_task.c

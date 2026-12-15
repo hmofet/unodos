@@ -135,9 +135,19 @@ static pci_dev g_pci;
 static u16 g_devid;                     /* PCI device id (for diagnostics)     */
 static int g_present, g_bound;
 
-static u32 r32(u32 o) { u32 v = *(volatile u32 *)(g_bar + o); iot(IOT_R32, o, v); return v; }
-static void w32(u32 o, u32 v) { *(volatile u32 *)(g_bar + o) = v; iot(IOT_W32, o, v); }
-static void w8_(u32 o, u8 v) { *(volatile u8 *)(g_bar + o) = v; iot(IOT_W8, o, v); }
+/* x86 keeps a store to a ring ahead of the doorbell that announces it, and a
+ * load of a status word ahead of the data it vouches for. Arm promises neither
+ * between ordinary memory and device memory. */
+#if defined(__aarch64__)
+#define IO_WMB() __asm__ volatile ("dsb st" ::: "memory")
+#define IO_RMB() __asm__ volatile ("dsb ld" ::: "memory")
+#else
+#define IO_WMB() ((void)0)
+#define IO_RMB() ((void)0)
+#endif
+static u32 r32(u32 o) { u32 v = *(volatile u32 *)(g_bar + o); IO_RMB(); iot(IOT_R32, o, v); return v; }
+static void w32(u32 o, u32 v) { IO_WMB(); *(volatile u32 *)(g_bar + o) = v; iot(IOT_W32, o, v); }
+static void w8_(u32 o, u8 v) { IO_WMB(); *(volatile u8 *)(g_bar + o) = v; iot(IOT_W8, o, v); }
 static void w64_(u32 o, u64 v) { w32(o, (u32)v); w32(o+4, (u32)(v>>32)); }
 static void set_bit_(u32 o, u32 m) { w32(o, r32(o) | m); }
 static void clr_bit_(u32 o, u32 m) { w32(o, r32(o) & ~m); }

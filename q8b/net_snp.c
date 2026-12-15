@@ -8,6 +8,13 @@
 #include "q8b.h"
 #include "../pc64/net.h"
 #include "../pc64/pc64_http.h"
+#ifdef Q8B_PCI_TEST
+#include "../pc64/e1000e.h"
+#else
+#include "../pc64/iwlwifi.h"
+#include "../pc64/rtwifi.h"
+#include "../pc64/mrvlwifi.h"
+#endif
 #include <string.h>
 
 void uno_pc64_delay_ms(int ms);
@@ -170,17 +177,44 @@ void q8b_snp_close(void)
  * calls pc64_net_up() first and tries again later on 0. Neither may hold the
  * frame loop for long, so a missing cable costs one look every two seconds and
  * DHCP is finished by the shell's own net_poll() calls. */
+/* No cable: is there a Wi-Fi card in the M.2 slot, and a network it knows?
+ * Bringing one up holds the frame loop for seconds, so this is tried twice at
+ * most; after that the Control Panel's Wi-Fi page is the way to join. */
+static uno_nic_t *card_nic(const unsigned char **mac)
+{
+    static const struct { uno_nic_t *(*nic)(void); const unsigned char *(*mac)(void); } t[] = {
+#ifdef Q8B_PCI_TEST
+        { e1000e_nic, e1000e_mac },
+#else
+        { iwl_nic, iwl_mac }, { rtwifi_nic, rtwifi_mac }, { mrvlwifi_nic, mrvlwifi_mac },
+#endif
+    };
+    unsigned i;
+    for (i = 0; i < sizeof t / sizeof t[0]; i++) {
+        uno_nic_t *n = t[i].nic();
+        if (n) { *mac = t[i].mac(); return n; }
+    }
+    return 0;
+}
+
 static int bind_nic(void)
 {
+    static int looks;
+    const unsigned char *mac = g_mac;
     static int bound;
     static unsigned long long next;
     uno_nic_t *nic;
     if (bound) return 1;
     if (next && q8b_ms() < next) return 0;
     nic = q8b_snp_open();
+    if (!nic && (looks == 3 || looks == 15)) {     /* a cable gets 6 s to come up first */
+        nic = card_nic(&mac);
+        if (nic) q8b_log("net: using the card in the M.2 slot");
+    }
+    looks++;
     next = q8b_ms() + 2000;
     if (!nic) return 0;
-    net_init(nic, g_mac);
+    net_init(nic, mac);
     net_dhcp_start();
     bound = 1;
     return 1;

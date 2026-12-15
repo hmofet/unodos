@@ -92,6 +92,15 @@ int       uno_afe_init(void);
 short    *uno_afe_ring(unsigned *frames);
 unsigned  uno_afe_pos(void);
 #endif
+/* The same, under a neutral name and with the kick the AC'97 path has, for a
+ * port whose hardware wants to be told when the ring has been written
+ * (q8b/adsp.c, a Qualcomm audio DSP). */
+#ifdef UNO_SND_BACKEND_PORT
+int       uno_snd_port_init(void);
+short    *uno_snd_port_ring(unsigned *frames);
+unsigned  uno_snd_port_pos(void);
+void      uno_snd_port_kick(void);
+#endif
 
 void uno_snd_init(void)
 {
@@ -100,6 +109,13 @@ void uno_snd_init(void)
         g_ring = uno_afe_ring(&g_frames);
         g_pos  = uno_afe_pos;  g_kick = 0;
         g_name = "MT6771 AFE";
+    } else
+        return;
+#elif defined(UNO_SND_BACKEND_PORT)
+    if (uno_snd_port_init()) {
+        g_ring = uno_snd_port_ring(&g_frames);
+        g_pos  = uno_snd_port_pos;  g_kick = uno_snd_port_kick;
+        g_name = UNO_SND_BACKEND_PORT;
     } else
         return;
 #else
