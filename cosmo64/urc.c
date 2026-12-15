@@ -202,6 +202,12 @@ int uno_pc64_set_bootnext(unsigned int n)
     return 0;
 }
 
+int uno_pc64_boot_entry(int i, unsigned int *num, char *desc, int cap, int *active)
+{
+    (void)i; (void)num; (void)desc; (void)cap; (void)active;
+    return -1;                               /* no firmware boot menu to read */
+}
+
 int uno_pc64_add_boot_entry(void)
 {
     return 0;

@@ -83,9 +83,9 @@ real capability the user must hold or be granted:
 
 | Panel wording | Capability | Tier | What the link can then do |
 |---|---|---|---|
-| **Watch** | `automate.observe` | ADMIN | `probe` `log` `uptime` `apps` `vols` `disks` `devices` `screen` `stream` `disc` `caps` |
+| **Watch** | `automate.observe` | ADMIN | `probe` `log` `uptime` `apps` `vols` `disks` `devices` `screen` `stream` `disc` `caps` `boots` |
 | **Control** | `automate.drive` | ADMIN | `key` `pointer` `launch` `close` `test` `guard` `pet` `safe` |
-| **Full access** | `automate.system` | KERNEL | `put` `mkdir` `install` `arm` `disarm` `readsec` `writesec` `gptinit` `mkpart` `mkfs` `prepdisk` `makeboot` `bootnext` `reboot` `poweroff` `py` `iwl` `eth` `hwwdt` `ssh` `nst` |
+| **Full access** | `automate.system` | KERNEL | `put` `mkdir` `install` `arm` `disarm` `readsec` `writesec` `gptinit` `mkpart` `mkfs` `prepdisk` `makeboot` `bootnext` `bootto` `reboot` `poweroff` `py` `iwl` `eth` `hwwdt` `ssh` `nst` |
 
 Enabling runs `unosec_request(cap, SESSION)` per ticked level. A user whose
 roles already cover one gets it silently (the built-in `admin` role holds every
@@ -295,6 +295,8 @@ FAIL when someone installs an app; it silently drives a different one.
 | `ssh close` | drop the current connection (idempotent) | `ok`/`err` |
 | `xfer <subcmd…>` | **UnoTransfer** (pc64/UNOXFER.md): the box fetches files ITSELF over SCP / HTTP / HTTPS / WebDAV / TFTP, so the payload never crosses this channel and `put`'s 8 MB cap does not apply. `site`/`sites`/`siterm` (saved connections, no secret - an SSH site names an unossh key), `caps`/`vols`, `ls`, `pull`/`push` (with `-r` for a whole directory tree), `jobs`/`status`/`cancel`/`reap`/`log`, `stage`. Pass-through to `unoxfer_cmd`; the grammar and the report format are unoxfer's | the report, then `ok`/`err` |
 | `hwwdt <subcmd…>` | PCH TCO hardware watchdog (unodevices' `uno_hw_wdt_cmd`), the guard's IRQs-off backstop. `status` (present/gen/TCOBASE + raw `GEN_PMCON_A` `fw=0x..` dump); `arm <s>`/`pet`/`disarm` drive the TCO directly (**safe**: an armed-but-unpetted TCO resets in ~`<s>`, and if NO_REBOOT wasn't truly cleared it simply doesn't, never a hard hang); `selftest <s>`/`wedge` cli-spin to trigger the IRQs-off wedge (never returns; only the TCO recovers) | the report, then `ok`/`err` |
+| `boots` | the firmware's boot menu, one row per `BootOrder` entry, in boot order. Reads variables only; attached only | one `ok` line per entry: `num active\|inactive description` / `err unavailable…` |
+| `bootto <windows\|linux\|name>` | boot that entry ONCE and reset now: resolve the name against `boots`, set `BootNext`, and reset only if the firmware accepted it. `windows` and `linux` match a family of descriptions; anything else is a case-insensitive part of the description, and an exact description wins. The permanent boot order is not touched | `ok rebooting into <description>` / `err no such entry…` / `err several entries match…` / `err the firmware refused BootNext - not rebooting` |
 
 > **Durability.** The native FAT cache is write-back, and post-detach nothing
 > flushes it on its own. `poweroff`/`reboot` therefore `uno_fat_sync()` (flush all

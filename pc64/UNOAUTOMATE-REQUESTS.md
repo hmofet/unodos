@@ -11663,3 +11663,22 @@ moved in their files:
 Verified in QEMU on buildhost with probe shots, over PS/2 and over a `usb-kbd`
 with the i8042 disabled (`docs_shots.py probe_uw_keys probe_uw_menu
 probe_uc_keys probe_uw_italic`, plus a URC Shift+click probe).
+
+## 2026-12-15 - CLAIM + DONE (at arin's direction): `boots` and `bootto`, and arming from the boot medium
+
+For the Radxa Dragon Q8B port (`q8b/`), a headless board that shares its
+machine with Windows and Linux, so URC has to be able to leave UnoDOS.
+
+- **`boots`** (OBSERVE) lists the firmware's boot menu.
+- **`bootto <windows|linux|name>`** (SYSTEM) sets `BootNext` by NAME and resets.
+  It refuses zero or several matches and never resets unless the firmware took
+  the variable. Additive: `bootnext <n>` is unchanged. Works on any attached
+  pc64 machine, not only the Q8B.
+- **`UNO_URC_CFG`** (build flag, set only by `q8b/mk.sh`): the production gate
+  arms from `urc-auth=<6 characters>` in a config file on the boot medium, and
+  `urc-system` adds the SYSTEM power. Missing or malformed means shut. After a
+  three-strike lockout it re-arms itself in five minutes, because nobody can
+  walk over to the console. x86 production builds do not define the flag and
+  are unchanged: their only way to arm is still the console panel.
+
+Verified under AArch64 UEFI by `q8b/test/gate.py`.

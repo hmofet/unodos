@@ -56,6 +56,8 @@ int   uno_fs_volumes(void);
 const char *uno_fs_volume_name(int vol);
 void  uno_native_reset(void);
 int   uno_pc64_set_bootnext(unsigned int n);                     /* uefi_main.c */
+int   uno_pc64_boot_entry(int i, unsigned int *num, char *desc, int cap,
+                          int *active);                          /* uefi_main.c */
 int   uno_pc64_add_boot_entry(const void *disk_dp, unsigned long long first,
                               unsigned long long last, const unsigned char guid[16],
                               const char *desc, const char *path, int make_default);
@@ -1077,6 +1079,102 @@ static void do_auth(const char *id, char *args)
     rsp(id, "end", 0);
 }
 
+/* ---- the firmware's boot menu (boots / bootto) ----------------------------- *
+ * `bootnext <n>` needs the number, and then a separate `reboot`. On a machine
+ * that shares its disks with other systems the operator knows a NAME, and gets
+ * one try: so `bootto` resolves the name, refuses anything that matches zero or
+ * several entries, sets BootNext, and resets only after the firmware took it. */
+static int ci_has(const char *hay, const char *needle)
+{
+    int i, j;
+    if (!*needle) return 0;
+    for (i = 0; hay[i]; i++) {
+        for (j = 0; needle[j]; j++) {
+            char a = hay[i + j], b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+        }
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
+
+static int ci_eq(const char *a, const char *b)
+{
+    int n = 0, m = 0;
+    while (a[n]) n++;
+    while (b[m]) m++;
+    return n == m && ci_has(a, b);
+}
+
+/* "windows" and "linux" name a family; anything else is part of the entry's own
+ * description, and an exact description wins over a partial one. */
+static int boot_matches(const char *desc, const char *want)
+{
+    static const char *const lin[] = { "linux", "radxa os", "debian", "ubuntu",
+        "fedora", "opensuse", "armbian", "grub", "systemd-boot", 0 };
+    int k;
+    if (ci_eq(want, "windows")) return ci_has(desc, "windows");
+    if (ci_eq(want, "linux")) {
+        for (k = 0; lin[k]; k++) if (ci_has(desc, lin[k])) return 1;
+        return 0;
+    }
+    return ci_has(desc, want);
+}
+
+static void do_boots(const char *id)
+{
+    char d[64], t[96];
+    unsigned int n = 0;
+    int i, act = 0, r = -1;
+    for (i = 0; i < 128 && (r = uno_pc64_boot_entry(i, &n, d, (int)sizeof d, &act)) > 0; i++) {
+        SB b; sb_init(&b, t, sizeof t);
+        sb_i(&b, (long)n); sb_s(&b, act ? " active " : " inactive "); sb_s(&b, d);
+        t[b.len] = 0;
+        rsp(id, "ok", t);
+    }
+    if (!i) rsp(id, "err", r < 0 ? "unavailable (detached / no firmware variables)" : "no entries");
+    rsp(id, "end", 0);
+}
+
+static void do_bootto(const char *id, char *args)
+{
+    char d[64], hit[64], t[128];
+    unsigned int n = 0, hitn = 0;
+    int i, act = 0, r, hits = 0, exact = 0, k;
+    SB b;
+    while (args && *args == ' ') args++;
+    if (!args || !*args) {
+        rsp(id, "err", "usage: bootto <windows|linux|entry name>"); rsp(id, "end", 0); return;
+    }
+    for (k = 0; args[k]; k++) ;
+    while (k > 0 && args[k - 1] == ' ') args[--k] = 0;
+    for (i = 0; i < 128; i++) {
+        r = uno_pc64_boot_entry(i, &n, d, (int)sizeof d, &act);
+        if (r < 0) {
+            rsp(id, "err", "unavailable (detached / no firmware variables)");
+            rsp(id, "end", 0); return;
+        }
+        if (!r) break;
+        if (exact || !boot_matches(d, args)) continue;
+        if (ci_eq(d, args)) { exact = 1; hits = 0; }
+        if (!hits++) { hitn = n; for (k = 0; k < 63 && d[k]; k++) hit[k] = d[k]; hit[k] = 0; }
+    }
+    if (hits != 1) {
+        rsp(id, "err", hits ? "several entries match - see `boots`" : "no such entry - see `boots`");
+        rsp(id, "end", 0); return;
+    }
+    if (!uno_pc64_set_bootnext(hitn)) {
+        rsp(id, "err", "the firmware refused BootNext - not rebooting"); rsp(id, "end", 0); return;
+    }
+    sb_init(&b, t, sizeof t);
+    sb_s(&b, "rebooting into "); sb_s(&b, hit);
+    t[b.len] = 0;
+    rsp(id, "ok", t); rsp(id, "end", 0);
+    g_pending_reboot = 1;
+}
+
 /* `caps` - what may this link do?  A client asks once after `auth` and greys
  * out the rest of its UI, instead of discovering the boundary by tripping it. */
 static void do_caps(const char *id)
@@ -1326,6 +1424,10 @@ static void dispatch_cmd(const char *id, char *verb, char *args)
             ok ? "set" : "unavailable (detached / no runtime SetVariable)");
         rsp(id, "end", 0); return;
     }
+    /* boots - the firmware's boot menu, one row per entry in boot order.
+     * bootto <windows|linux|name> - boot that entry ONCE and reset now. */
+    if (!strcmp_(verb, "boots"))  { do_boots(id); return; }
+    if (!strcmp_(verb, "bootto")) { do_bootto(id, args); return; }
     /* guard <timeout-s> [reboot] - arm the host-attested dead-man's switch
      * BEFORE a risky verb (e.g. `iwl mvm` then `iwl rerun` into never-run
      * firmware). If the box can't service an inbound URC command within

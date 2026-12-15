@@ -36,6 +36,11 @@ static int          g_authed;                        /* current link is auth'd *
 static int          g_badauth;                       /* failed auth attempts   */
 static int          g_lockout;                       /* disarm on the next tick*/
 static int          g_grants[3];                     /* handles, to drop later */
+#ifdef UNO_URC_CFG
+static unsigned long long g_cfg_rearm;               /* uptime ms; see gate_tick */
+unsigned long long uno_dbg_uptime_ms(void);
+int   pc64_stress_cfg_value(const char *key, char *buf, int cap);
+#endif
 
 #define BADAUTH_MAX 3          /* then disarm: no brute-force oracle on a LAN */
 
@@ -103,6 +108,7 @@ static const GateRow GATE[] = {
     { "disc",     UNOAUTO_P_OBSERVE },   /* self-test verb: debug builds only    */
 #endif
     { "caps",     UNOAUTO_P_OBSERVE },
+    { "boots",    UNOAUTO_P_OBSERVE },   /* reads the firmware boot menu         */
     /* unostream: exports what the screen shows (plus nothing else), so it is
      * OBSERVE exactly like `screen` - see the judgement notes above. */
     { "stream",   UNOAUTO_P_OBSERVE },
@@ -142,6 +148,7 @@ static const GateRow GATE[] = {
     { "prepdisk", UNOAUTO_P_SYSTEM },
     { "makeboot", UNOAUTO_P_SYSTEM },
     { "bootnext", UNOAUTO_P_SYSTEM },
+    { "bootto",   UNOAUTO_P_SYSTEM },    /* bootnext + reboot, by name           */
     { "reboot",   UNOAUTO_P_SYSTEM },
     { "poweroff", UNOAUTO_P_SYSTEM },
     { "py",       UNOAUTO_P_SYSTEM },
@@ -338,6 +345,18 @@ void unoauto_gate_tick(void)
      * frame, so the listener came up and vanished before any client could dial
      * in.  Production arms always set g_console_sess (unoauto_gate_arm refuses
      * without a valid one), so this is not a hole in the real path. */
+#ifdef UNO_URC_CFG
+    /* Nobody can walk over and re-arm this machine, and three bad guesses from
+     * any host on the LAN would otherwise cut it off until a power cycle. Come
+     * back by itself after five minutes: that still allows fewer than 900
+     * guesses a day against a million or more PINs. The stamp is set in
+     * unoauto_gate_auth, which can stand the channel down by itself. */
+    if (g_cfg_rearm && !g_armed && uno_dbg_uptime_ms() >= g_cfg_rearm) {
+        void unoauto_remote_boot(void);
+        g_cfg_rearm = 0;
+        unoauto_remote_boot();
+    }
+#endif
     if (g_lockout) { g_lockout = 0; unoauto_gate_disarm("failed authentication"); return; }
     if (g_armed && g_console_sess && !unosec_session_valid(g_console_sess))
         unoauto_gate_disarm("owner session ended");
@@ -386,6 +405,29 @@ void unoauto_gate_boot(void)
     g_armed  = 1;
     unoauto_log(UA_CH_SCRIPT, "urc: DEBUG.CFG urc-auth - production gate armed "
                               "(observe+drive, token from config)");
+#elif defined(UNO_URC_CFG)
+    /* A PRODUCTION image for a board with no console (q8b/): the PIN comes from
+     * a config file on the boot medium, put there by whoever made the medium.
+     * That person could equally have replaced the kernel, so the file grants
+     * nothing they did not already hold. Every other production rule stands:
+     * authenticate first, the per-verb table, three strikes.
+     *
+     * FAILS CLOSED: no key, or a PIN of any other length, leaves the channel
+     * shut. SYSTEM is a second key because it is the half that can write files
+     * and reset the machine. */
+    char t[UNOAUTO_TOKEN_BUF + 1];
+    if (g_armed || g_cfg_rearm) return;
+    if (pc64_stress_cfg_value("urc-auth", t, (int)sizeof t) != UNOAUTO_TOKEN_CHARS) return;
+    strcpy_n(g_token, t, (int)sizeof g_token);
+    memset(t, 0, sizeof t);
+    g_powers = UNOAUTO_P_OBSERVE | UNOAUTO_P_DRIVE;
+    if (pc64_stress_cfg_flag("urc-system") > 0) g_powers |= UNOAUTO_P_SYSTEM;
+    g_owner  = UNOSEC_UID_SYSTEM;
+    strcpy_n(g_owner_name, "boot-medium", (int)sizeof g_owner_name);
+    g_armed  = 1;
+    g_badauth = 0;
+    unoauto_log(UA_CH_SCRIPT, "urc: armed from the boot medium (system=%d)",
+                (g_powers & UNOAUTO_P_SYSTEM) != 0);
 #endif
 }
 
@@ -456,7 +498,12 @@ int unoauto_gate_auth(const char *token)
          * the third attempt answer with a dropped connection instead of a
          * refusal, which is worse for an operator who simply mistyped and tells
          * an attacker the same thing anyway. */
-        if (g_badauth >= BADAUTH_MAX) g_lockout = 1;
+        if (g_badauth >= BADAUTH_MAX) {
+            g_lockout = 1;
+#ifdef UNO_URC_CFG
+            g_cfg_rearm = uno_dbg_uptime_ms() + 300000ull;
+#endif
+        }
         return 0;
     }
 
