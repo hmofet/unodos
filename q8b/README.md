@@ -68,8 +68,7 @@ above it, add `0x140000000`, and look in `llvm-objdump -d BOOTAA64.EFI`.
 
 ## What is missing
 
-- Sound: a driver is started (`adsp.c`) but **has not been heard yet**, so
-  it is off. See below. Music and UnoAmp open but are silent.
+- The headphone jack. Sound comes out of HDMI only; see below.
 - Wi-Fi: nothing is soldered to the board; it has an empty M.2 E-key slot. With
   no cable, UnoDOS looks there for a card pc64 has a driver for (Intel 8000 to
   AX210, some Realtek and Marvell; firmware and `WIFI.CFG` as in
@@ -80,31 +79,35 @@ above it, add `0x140000000`, and look in `llvm-objdump -d BOOTAA64.EFI`.
 - Installing to a disk: the installer offers no targets, on purpose.
 - The Linux and Android appliances: no hypervisor support here.
 
-## Sound: where it stands
+## Sound
 
-The processor cannot reach the audio hardware; the audio DSP owns it. The
-board's firmware has already started that DSP, so no Qualcomm firmware is
-needed. `adsp.c` sends it audio commands over the shared-memory link, aimed at
-the HDMI output. The commands were worked out from what Linux sends on the same
-board.
+Sound comes out of the HDMI port at 48 kHz stereo (`adsp.c`). The processor cannot
+reach the audio hardware; the audio DSP owns it. The board's firmware has already
+started that DSP, so no Qualcomm firmware is needed. `adsp.c` opens an audio channel
+through the firmware's own link service and sends the commands Linux sends on the
+same board.
 
-It opens its channel through the firmware's own link service. An earlier version
-took the link over instead, and the board froze within about a minute, both times,
-until the power was cut: the firmware uses that link for USB-C power.
+Proven on the board (2026-12-15): tones heard from the monitor; tunes, MIDI and MP3
+from the Music app, over ten minutes without a late block; a reboot during playback.
 
-Tested on the board as a separate module (2026-12-15), twice: the DSP accepts
-every command, plays at exactly 48 kHz (562 blocks in 24 s, no errors), closes
-cleanly and opens again, and the board stays up. **Nobody has confirmed hearing it
-yet**, and it has not run inside the shell, so it stays off by default.
+Limits:
+
+- It starts once, at boot. With no picture on HDMI then, there is no sound until the
+  next boot.
+- Tried with one monitor. The clock setting assumes the display link runs at
+  8.1 Gb/s per lane; on a slower link the sound may be missing or wrong.
+- The headphone jack is a separate codec (WCD9385) and is not started.
+
+Never take the DSP link's rings over from the firmware. An earlier version did, and
+the board froze within about a minute, both times, until the power was cut: the
+firmware uses that link for USB-C power.
 
 Two facts about this firmware that matter beyond sound: boot settings are saved
 only by the firmware's own reset, so after a power cut the board repeats its
 last one-time boot (UnoDOS, if that is what was cut); and the SoC's hardware
 watchdog stops the board rather than resetting it.
 
-    UNO_EXTRA="-DQ8B_SOUND -DADSP_TRACE" q8b/build.sh
-
-The headphone jack is a separate codec (WCD9385) and is not started.
+To log what the DSP answers: `UNO_EXTRA=-DADSP_TRACE q8b/build.sh`.
 
 ## Files
 
@@ -113,7 +116,7 @@ The headphone jack is a separate codec (WCD9385) and is not started.
 | `native.c`, `cpu.s` | entry, time, reset, watchdog |
 | `net_snp.c` | the network card, over SNP; a card in the M.2 slot when there is no cable |
 | `pci_fw.c` | PCI for pc64's Wi-Fi drivers, over the firmware; shows Wi-Fi cards only |
-| `adsp.c` | sound through the audio DSP: unfinished, off by default |
+| `adsp.c` | sound through the audio DSP, out of HDMI |
 | `urc.c` | the remote channel's platform half, `URC.CFG`, the log (`\Q8BLOG.TXT`) |
 | `entropy.c` | random numbers from the firmware |
 | `stubs.c` | the PC hardware this board does not have |

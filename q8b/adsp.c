@@ -167,20 +167,27 @@ static int send_msg(const void *m, u32 n, int ms)
     }
 }
 
-static int link_open(void)
+/* Also the proof that this is the board: nothing below may touch a hardware
+ * register before it says yes. */
+static int link_find(void)
 {
     static EFI_GUID id = { 0x3BFCF64D, 0x00CD, 0x41CB, { 0xBE, 0xA5, 0xA7, 0x6C, 0x3A, 0x24, 0x3D, 0xED } };
-    static GCFG cfg;
     EFI_HANDLE *h = 0;
     UINTN n = 0;
-    u32 i;
-    int r = 0;
     if (bs()->LocateHandleBuffer(2, &id, 0, &n, &h) != EFI_SUCCESS || !h) {
         q8b_log("sound: the firmware has no DSP link"); return 0;
     }
     if (bs()->HandleProtocol(h[0], &id, (void **)&g_gl) != EFI_SUCCESS) g_gl = 0;
     bs()->FreePool(h);
     if (!g_gl || g_gl->version != GLINK_VERSION) { q8b_log("sound: unknown DSP link version"); return 0; }
+    return 1;
+}
+
+static int link_open(void)
+{
+    static GCFG cfg;
+    u32 i;
+    int r = 0;
     cfg.transport = "SMEM"; cfg.remote = "lpass"; cfg.name = "adsp_apps";
     cfg.rx = cb_rx; cfg.tx_done = cb_tx_done; cfg.state = cb_state;
     if (g_gl->open(&cfg, &g_ch, &r) != EFI_SUCCESS || r || !g_ch) {
@@ -388,15 +395,16 @@ static int dp_audio(void)
         { 0x290, 0x71060000 }, { 0x294, 0x00004B0F },      /* ISRC                   */
         { 0x210, 0x80004130 },                             /* clock recovery, 8.1 Gb/s lanes */
     };
-    unsigned i;
-    if (!mapped(DP) || !(rd(DP) & 1)) { q8b_log("sound: no picture on HDMI"); return 0; }
+    static const u8 late[4] = { 14, 8, 8, 5 };             /* by lanes - 1 */
+    unsigned i, lanes = (rd(DP + 8) >> 4) & 3;
     for (i = 0; i < sizeof t / sizeof t[0]; i++) wr(DP + t[i].reg, t[i].v);
     wr(DP + 0x228, rd(DP + 0x228) | 0x00100066u);          /* send those five        */
     wr(DP + 0x22C, 0x1B800004u);
-    wr(DP + 0x44, (rd(DP + 0x44) & ~0x1Fu) | 5u);          /* how late a line may end, four lanes */
+    wr(DP + 0x44, (rd(DP + 0x44) & ~0x1Fu) | late[lanes]);  /* how late a line may end */
     barrier();
     wr(DP + 0x200, rd(DP + 0x200) | 1u);
     barrier();
+    q8b_log("sound: HDMI carries %d lanes", (int)lanes + 1);
     return 1;
 }
 
@@ -405,6 +413,8 @@ static int bring_up(void)
 {
     u64 a;
     u32 i;
+    if (!link_find()) return 0;
+    if (!mapped(DP) || !(rd(DP) & 1)) { q8b_log("sound: no picture on HDMI, so no sound"); return 0; }
     if (!link_open()) return 0;
     begin(OP_STATE, APM, APM);
     if (!command("DSP state", 0)) return 0;
@@ -428,17 +438,12 @@ static int bring_up(void)
 
 int uno_snd_port_init(void)
 {
-#ifdef Q8B_SOUND
     static int tried;
     if (tried) return g_up;
     tried = 1;
     g_up = bring_up();
     if (!g_up) uno_snd_port_stop();
     return g_up;
-#else
-    (void)bring_up;
-    return 0;
-#endif
 }
 
 /* Before a reset: the DSP must not go on reading memory that is no longer ours. */
